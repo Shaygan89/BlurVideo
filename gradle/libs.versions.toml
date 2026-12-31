@@ -9,12 +9,14 @@ activityCompose = "1.13.0"
 composeBom = "2024.09.00"
 cameraX = "1.4.2"
 mlKitSegmentation = "16.0.0-beta6"
+mlKitObjectDetection = "17.0.2"
 
 [libraries]
 androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "cameraX" }
 androidx-camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "cameraX" }
 androidx-camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "cameraX" }
 mlkit-selfie-segmentation = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlKitSegmentation" }
+mlkit-object-detection = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlKitObjectDetection" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
