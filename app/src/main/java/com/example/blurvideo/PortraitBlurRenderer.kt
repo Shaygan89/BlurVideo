@@ -73,8 +73,6 @@ class PortraitBlurProcessor : SurfaceProcessor {
     private var blurTextures = IntArray(2)
     private var blurFramebuffers = IntArray(2)
 
-    private var cameraWidth = 0
-    private var cameraHeight = 0
     private var maskWidth = 0
     private var maskHeight = 0
     private var blurWidth = 0
@@ -210,9 +208,11 @@ class PortraitBlurProcessor : SurfaceProcessor {
         val size = inputSize ?: return
         try {
             uploadLatestMask()
-            ensureBlurTargets(size.width, size.height)
-            renderHorizontalBlur()
-            renderVerticalBlur()
+            if (hasMask) {
+                ensureBlurTargets(size.width, size.height)
+                renderHorizontalBlur()
+                renderVerticalBlur()
+            }
 
             val timestamp = texture.timestamp
             for ((output, eglSurface) in outputs.toMap()) {
