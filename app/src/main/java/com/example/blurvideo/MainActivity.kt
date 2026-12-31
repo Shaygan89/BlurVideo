@@ -474,6 +474,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                         groupBuilder.addEffect(effect)
 
                         val activeAnalyzer = PortraitSegmentationAnalyzer(
+                            callbackExecutor = analysisExecutor,
                             onMask = { bytes, width, height ->
                                 activeProcessor.submitMask(bytes, width, height)
                             },
@@ -534,6 +535,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
 }
 
 private class PortraitSegmentationAnalyzer(
+    private val callbackExecutor: ExecutorService,
     private val onMask: (ByteArray, Int, Int) -> Unit,
     private val onProgress: (Int) -> Unit,
     private val onTracking: (String) -> Unit
@@ -586,7 +588,7 @@ private class PortraitSegmentationAnalyzer(
 
         try {
             segmenter.process(input)
-                .addOnSuccessListener(AnalysisExecutor.instance) { mask ->
+                .addOnSuccessListener(callbackExecutor) { mask ->
                     if (closed.get()) return@addOnSuccessListener
                     try {
                         val maskWidth = mask.width
@@ -614,10 +616,10 @@ private class PortraitSegmentationAnalyzer(
                         android.util.Log.w("BlurVideo", "Unable to prepare segmentation mask", error)
                     }
                 }
-                .addOnFailureListener(AnalysisExecutor.instance) { error ->
+                .addOnFailureListener(callbackExecutor) { error ->
                     android.util.Log.w("BlurVideo", "Person segmentation failed", error)
                 }
-                .addOnCompleteListener(AnalysisExecutor.instance) { finishTask() }
+                .addOnCompleteListener(callbackExecutor) { finishTask() }
         } catch (error: Exception) {
             android.util.Log.w("BlurVideo", "Unable to start segmentation", error)
             finishTask()
@@ -626,7 +628,7 @@ private class PortraitSegmentationAnalyzer(
         if (runObjectDetection) {
             try {
                 objectDetector.process(input)
-                    .addOnSuccessListener(AnalysisExecutor.instance) { objects ->
+                    .addOnSuccessListener(callbackExecutor) { objects ->
                         if (closed.get()) return@addOnSuccessListener
                         val prominent = objects.firstOrNull()
                         onTracking(
@@ -638,11 +640,11 @@ private class PortraitSegmentationAnalyzer(
                             }
                         )
                     }
-                    .addOnFailureListener(AnalysisExecutor.instance) { error ->
+                    .addOnFailureListener(callbackExecutor) { error ->
                         android.util.Log.w("BlurVideo", "Object tracking failed", error)
                         onTracking("Unavailable")
                     }
-                    .addOnCompleteListener(AnalysisExecutor.instance) { finishTask() }
+                    .addOnCompleteListener(callbackExecutor) { finishTask() }
             } catch (error: Exception) {
                 android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
                 onTracking("Unavailable")
@@ -715,6 +717,3 @@ private class PortraitSegmentationAnalyzer(
     }
 }
 
-private object AnalysisExecutor {
-    val instance = Executors.newSingleThreadExecutor()
-}
