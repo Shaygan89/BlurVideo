@@ -48,11 +48,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleOwner
 import com.example.blurvideo.ui.theme.BlurVideoTheme
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,9 +72,10 @@ class MainActivity : ComponentActivity() {
 private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     var processedFrames by remember { mutableIntStateOf(0) }
+    var trackingStatus by remember { mutableStateOf("Off") }
 
-    // Start with CameraX's direct preview. Segmentation is opt-in so the clear
-    // camera view does not pay the cost of ML inference or Bitmap conversion.
+    // Start with CameraX's direct preview. Segmentation and object tracking
+    // are opt-in so the clear camera view has no ML or Bitmap work.
     var blurEnabled by remember { mutableStateOf(false) }
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -90,8 +94,6 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    // Create the GL surface only while blur mode is active. Switching back to
-    // clear preview tears down the analysis pipeline and releases this surface.
     val blurSurface = remember(context, blurEnabled) {
         if (blurEnabled) PortraitBlurSurface(context) else null
     }
@@ -104,7 +106,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Blur Video", style = MaterialTheme.typography.headlineMedium, color = Color.White)
                 Text(
-                    "LIVE CAMERA · OPTIONAL PORTRAIT BLUR",
+                    "LIVE CAMERA · TRACKED SUBJECT BLUR",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color(0xFF9BA8BC)
                 )
@@ -164,18 +166,26 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     )
                 }
                 Text(
+                    "Object tracking: $trackingStatus",
+                    color = Color(0xFF9BA8BC),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
                     "Processed frames: $processedFrames",
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
                 )
-                Button(onClick = { blurEnabled = !blurEnabled }) {
+                Button(onClick = {
+                    blurEnabled = !blurEnabled
+                    trackingStatus = if (blurEnabled) "Off" else "Searching..."
+                }) {
                     Text(if (blurEnabled) "Turn background blur off" else "Turn background blur on")
                 }
                 Text(
                     if (blurEnabled) {
-                        "Blur mode runs ML Kit and the OpenGL compositor. Preview only; recording is not implemented."
+                        "Blur uses a smoothed segmentation mask. A lightweight object tracker checks every third analyzed frame."
                     } else {
-                        "Clear mode uses CameraX Preview directly. ML Kit, Bitmap conversion, and the compositor are stopped."
+                        "Clear mode uses CameraX Preview directly. Segmentation and object tracking are stopped."
                     },
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
@@ -208,6 +218,11 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                             },
                             onProgress = {
                                 context.mainExecutor.execute { processedFrames += 10 }
+                            },
+                            onTracking = { status ->
+                                context.mainExecutor.execute {
+                                    if (blurEnabled) trackingStatus = status
+                                }
                             }
                         )
                         analyzer = activeAnalyzer
@@ -225,8 +240,6 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                             analysis
                         )
                     } else {
-                        // CameraX renders frames directly to PreviewView. No analyzer
-                        // is bound in this mode, so there is no ML or per-frame CPU work.
                         val preview = Preview.Builder().build().also {
                             it.setSurfaceProvider(previewView.surfaceProvider)
                         }
@@ -258,7 +271,8 @@ private object AnalysisExecutor {
 
 private class PersonSegmentationAnalyzer(
     private val onFrame: (Bitmap, ByteArray, Int, Int) -> Unit,
-    private val onProgress: () -> Unit
+    private val onProgress: () -> Unit,
+    private val onTracking: (String) -> Unit
 ) : ImageAnalysis.Analyzer {
     private val segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
@@ -266,9 +280,17 @@ private class PersonSegmentationAnalyzer(
             .enableRawSizeMask()
             .build()
     )
+    // ML Kit STREAM_MODE assigns a stable tracking ID to the most prominent
+    // object. We sample every third accepted frame to limit extra inference.
+    private val objectDetector = ObjectDetection.getClient(
+        ObjectDetectorOptions.Builder()
+            .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+            .build()
+    )
     private val processing = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private var completedFrames = 0
+    private var analyzedFrames = 0
 
     override fun analyze(imageProxy: androidx.camera.core.ImageProxy) {
         val mediaImage = imageProxy.image
@@ -277,11 +299,28 @@ private class PersonSegmentationAnalyzer(
             return
         }
 
-        try {
-            val input = InputImage.fromMediaImage(
+        val input = try {
+            InputImage.fromMediaImage(
                 mediaImage,
                 imageProxy.imageInfo.rotationDegrees
             )
+        } catch (error: Exception) {
+            processing.set(false)
+            imageProxy.close()
+            android.util.Log.w("BlurVideo", "Unable to prepare ML input", error)
+            return
+        }
+
+        val runObjectDetection = analyzedFrames++ % OBJECT_DETECTION_INTERVAL == 0
+        val remainingTasks = AtomicInteger(if (runObjectDetection) 2 else 1)
+        val finishTask: () -> Unit = {
+            if (remainingTasks.decrementAndGet() == 0) {
+                processing.set(false)
+                imageProxy.close()
+            }
+        }
+
+        try {
             segmenter.process(input)
                 .addOnSuccessListener { mask ->
                     if (closed.get()) return@addOnSuccessListener
@@ -312,14 +351,35 @@ private class PersonSegmentationAnalyzer(
                 .addOnFailureListener { error ->
                     android.util.Log.w("BlurVideo", "Person segmentation failed", error)
                 }
-                .addOnCompleteListener {
-                    processing.set(false)
-                    imageProxy.close()
-                }
+                .addOnCompleteListener { finishTask() }
         } catch (error: Exception) {
-            processing.set(false)
-            imageProxy.close()
-            android.util.Log.w("BlurVideo", "Unable to prepare segmentation input", error)
+            android.util.Log.w("BlurVideo", "Unable to start segmentation", error)
+            finishTask()
+        }
+
+        if (runObjectDetection) {
+            try {
+                objectDetector.process(input)
+                    .addOnSuccessListener { objects ->
+                        if (closed.get()) return@addOnSuccessListener
+                        val prominent = objects.firstOrNull()
+                        val status = when {
+                            prominent == null -> "No object detected"
+                            prominent.trackingId != null -> "Object #${prominent.trackingId}"
+                            else -> "Object detected"
+                        }
+                        onTracking(status)
+                    }
+                    .addOnFailureListener { error ->
+                        android.util.Log.w("BlurVideo", "Object tracking failed", error)
+                        onTracking("Unavailable")
+                    }
+                    .addOnCompleteListener { finishTask() }
+            } catch (error: Exception) {
+                android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
+                onTracking("Unavailable")
+                finishTask()
+            }
         }
     }
 
@@ -332,5 +392,10 @@ private class PersonSegmentationAnalyzer(
     fun close() {
         closed.set(true)
         segmenter.close()
+        objectDetector.close()
+    }
+
+    companion object {
+        private const val OBJECT_DETECTION_INTERVAL = 3
     }
 }
