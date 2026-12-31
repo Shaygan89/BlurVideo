@@ -69,7 +69,6 @@ class PortraitBlurProcessor : SurfaceProcessor {
     private var externalBlurProgram = 0
     private var textureBlurProgram = 0
     private var compositeProgram = 0
-    private var cameraTexture = 0
     private var maskTexture = 0
     private var blurTextures = IntArray(2)
     private var blurFramebuffers = IntArray(2)
@@ -328,7 +327,6 @@ class PortraitBlurProcessor : SurfaceProcessor {
         compositeMaskTexelLocation = GLES20.glGetUniformLocation(compositeProgram, "uMaskTexel")
         compositeHasMaskLocation = GLES20.glGetUniformLocation(compositeProgram, "uHasMask")
 
-        cameraTexture = createExternalTexture()
         maskTexture = createTexture2D()
         eglReady = true
     }
@@ -513,7 +511,6 @@ class PortraitBlurProcessor : SurfaceProcessor {
     }
 
     private fun renderComposite() {
-        GLES20.glViewport(0, 0, 1, 1)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -625,9 +622,6 @@ class PortraitBlurProcessor : SurfaceProcessor {
                     }
                     if (blurFramebuffers.any { it != 0 }) {
                         GLES20.glDeleteFramebuffers(blurFramebuffers.size, blurFramebuffers, 0)
-                    }
-                    if (cameraTexture != 0) {
-                        GLES20.glDeleteTextures(1, intArrayOf(cameraTexture), 0)
                     }
                     if (maskTexture != 0) {
                         GLES20.glDeleteTextures(1, intArrayOf(maskTexture), 0)
