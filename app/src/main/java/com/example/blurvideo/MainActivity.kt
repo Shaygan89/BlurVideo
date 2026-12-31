@@ -270,7 +270,7 @@ private object AnalysisExecutor {
 }
 
 private class PersonSegmentationAnalyzer(
-    private val onFrame: (Bitmap, ByteArray, Int, Int) -> Unit,
+    private val onFrame: (Bitmap, ByteArray, Int, Int, List<TrackedObjectBox>) -> Unit,
     private val onProgress: () -> Unit,
     private val onTracking: (String, List<TrackedObjectBox>) -> Unit
 ) : ImageAnalysis.Analyzer {
