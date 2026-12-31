@@ -13,11 +13,20 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.max
 
+data class TrackedObjectBox(
+    val trackingId: Int?,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+)
+
 private data class SegmentedFrame(
     val bitmap: Bitmap,
     val mask: ByteArray,
     val maskWidth: Int,
-    val maskHeight: Int
+    val maskHeight: Int,
+    val trackingBoxes: List<TrackedObjectBox>
 )
 
 /**
@@ -38,8 +47,14 @@ class PortraitBlurSurface(context: Context) : GLSurfaceView(context) {
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun submitFrame(bitmap: Bitmap, mask: ByteArray, maskWidth: Int, maskHeight: Int) {
-        renderer.submit(SegmentedFrame(bitmap, mask, maskWidth, maskHeight))
+    fun submitFrame(
+        bitmap: Bitmap,
+        mask: ByteArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        trackingBoxes: List<TrackedObjectBox>
+    ) {
+        renderer.submit(SegmentedFrame(bitmap, mask, maskWidth, maskHeight, trackingBoxes))
         requestRender()
     }
 
@@ -54,6 +69,7 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
 
     private var compositeProgram = 0
     private var blurProgram = 0
+    private var overlayProgram = 0
 
     private var cameraTexture = 0
     private var maskTexture = 0
@@ -87,6 +103,9 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
     private var blurTexelLocation = -1
     private var blurDirectionLocation = -1
     private var blurRadiusLocation = -1
+    private var overlayPositionLocation = -1
+    private var overlayColorLocation = -1
+    private lateinit var overlayBuffer: FloatBuffer
 
     fun submit(frame: SegmentedFrame) {
         pending.getAndSet(frame)?.bitmap?.recycle()
@@ -101,6 +120,7 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
 
         compositeProgram = createProgram(VERTEX_SHADER, COMPOSITE_SHADER)
         blurProgram = createProgram(VERTEX_SHADER, BLUR_SHADER)
+        overlayProgram = createProgram(OVERLAY_VERTEX_SHADER, OVERLAY_FRAGMENT_SHADER)
 
         val cameraAndMask = IntArray(2)
         GLES20.glGenTextures(2, cameraAndMask, 0)
@@ -124,6 +144,12 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
         blurTexelLocation = GLES20.glGetUniformLocation(blurProgram, "uTexel")
         blurDirectionLocation = GLES20.glGetUniformLocation(blurProgram, "uDirection")
         blurRadiusLocation = GLES20.glGetUniformLocation(blurProgram, "uRadius")
+
+        overlayPositionLocation = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
+        overlayColorLocation = GLES20.glGetUniformLocation(overlayProgram, "uColor")
+        overlayBuffer = ByteBuffer.allocateDirect(8 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
 
         val vertices = floatArrayOf(
             -1f, -1f, 0f, 1f,
@@ -211,6 +237,11 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
             )
 
             drawQuad(compositePositionLocation, compositeTexCoordLocation)
+            drawTrackingBoxes(
+                frame.trackingBoxes,
+                frame.bitmap.width,
+                frame.bitmap.height
+            )
         } catch (error: Exception) {
             android.util.Log.e("BlurVideo", "GPU compositor failed", error)
         } finally {
@@ -338,6 +369,62 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
         drawQuad(blurPositionLocation, blurTexCoordLocation)
     }
 
+    private fun drawTrackingBoxes(
+        boxes: List<TrackedObjectBox>,
+        imageWidth: Int,
+        imageHeight: Int
+    ) {
+        if (boxes.isEmpty()) return
+
+        val imageAspect = imageWidth.toFloat() / imageHeight.coerceAtLeast(1)
+        val viewAspect = surfaceWidth.toFloat() / surfaceHeight.coerceAtLeast(1)
+        val cropX = if (imageAspect > viewAspect) viewAspect / imageAspect else 1f
+        val cropY = if (imageAspect > viewAspect) 1f else imageAspect / viewAspect
+
+        GLES20.glUseProgram(overlayProgram)
+        GLES20.glUniform4f(overlayColorLocation, 0.20f, 0.96f, 0.63f, 1f)
+        GLES20.glLineWidth(2f)
+        GLES20.glEnableVertexAttribArray(overlayPositionLocation)
+
+        for (box in boxes) {
+            fun toScreenX(value: Float): Float {
+                val uv = 0.5f + (value.coerceIn(0f, 1f) - 0.5f) * cropX
+                return uv * 2f - 1f
+            }
+            fun toScreenY(value: Float): Float {
+                val uv = 0.5f + (value.coerceIn(0f, 1f) - 0.5f) * cropY
+                return 1f - uv * 2f
+            }
+
+            val left = toScreenX(box.left)
+            val right = toScreenX(box.right)
+            val top = toScreenY(box.top)
+            val bottom = toScreenY(box.bottom)
+
+            overlayBuffer.position(0)
+            overlayBuffer.put(
+                floatArrayOf(
+                    left, top,
+                    right, top,
+                    right, bottom,
+                    left, bottom
+                )
+            )
+            overlayBuffer.position(0)
+            GLES20.glVertexAttribPointer(
+                overlayPositionLocation,
+                2,
+                GLES20.GL_FLOAT,
+                false,
+                0,
+                overlayBuffer
+            )
+            GLES20.glDrawArrays(GLES20.GL_LINE_LOOP, 0, 4)
+        }
+
+        GLES20.glDisableVertexAttribArray(overlayPositionLocation)
+    }
+
     private fun drawQuad(positionLocation: Int, texCoordLocation: Int) {
         quadBuffer.position(0)
         GLES20.glEnableVertexAttribArray(positionLocation)
@@ -413,6 +500,21 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
                 vTexCoord = aTexCoord;
+            }
+        """
+
+        private const val OVERLAY_VERTEX_SHADER = """
+            attribute vec2 aPosition;
+            void main() {
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+            }
+        """
+
+        private const val OVERLAY_FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform vec4 uColor;
+            void main() {
+                gl_FragColor = uColor;
             }
         """
 
