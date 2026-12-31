@@ -11,7 +11,7 @@ cameraX = "1.4.2"
 mlKitSegmentation = "16.0.0-beta6"
 mlKitObjectDetection = "17.0.2"
 mediaPipeTasksVision = "1.4.0"
-litert = "2.1.0"
+playServicesTflite = "16.5.0"
 
 [libraries]
 androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "cameraX" }
@@ -21,7 +21,8 @@ androidx-camera-video = { group = "androidx.camera", name = "camera-video", vers
 mlkit-selfie-segmentation = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlKitSegmentation" }
 mlkit-vision-objects = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlKitObjectDetection" }
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediaPipeTasksVision" }
-litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+play-services-tflite-java = { group = "com.google.android.gms", name = "play-services-tflite-java", version.ref = "playServicesTflite" }
+play-services-tflite-gpu = { group = "com.google.android.gms", name = "play-services-tflite-gpu", version.ref = "playServicesTflite" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
