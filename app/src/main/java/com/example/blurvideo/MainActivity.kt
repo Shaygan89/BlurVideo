@@ -192,6 +192,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         } catch (error: Exception) {
             activeRecording = false
             recordingStatus = "Could not start recording: ${error.message ?: "unknown error"}"
+            recordingRequested = false
         }
     }
 
@@ -538,7 +539,9 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                             effectTargets,
                             context.mainExecutor,
                             activeProcessor
-                        )
+                        ) { error ->
+                            cameraStatus = "Blur pipeline failed: ${error.message ?: error.javaClass.simpleName}"
+                        }
                         groupBuilder.addEffect(effect)
 
                         val activeAnalyzer = PortraitSegmentationAnalyzer(
@@ -591,6 +594,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     cameraStatus = "Camera setup failed: ${error.message ?: "unknown error"}"
                     camera = null
                     videoCapture = null
+                    recordingRequested = false
                     android.util.Log.e("BlurVideo", "Unable to bind camera use cases", error)
                 }
             }, context.mainExecutor)
