@@ -3,6 +3,7 @@ package com.example.blurvideo
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
@@ -29,6 +30,8 @@ import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
+import androidx.camera.view.transform.CoordinateTransform
+import androidx.camera.view.transform.ImageProxyTransformFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -109,6 +112,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     var cameraStatus by remember { mutableStateOf("Starting camera…") }
     var focusStatus by remember { mutableStateOf("Tap the preview to focus") }
     var focusMarker by remember { mutableStateOf<Offset?>(null) }
+    var trackedBox by remember { mutableStateOf<TrackedObjectBox?>(null) }
     var processedFrames by remember { mutableIntStateOf(0) }
     var recordingDuration by remember { mutableStateOf("00:00") }
 
@@ -273,6 +277,23 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     )
 
                     Canvas(modifier = Modifier.fillMaxSize()) {
+                        trackedBox?.let { box ->
+                            val left = box.left.coerceIn(0f, size.width)
+                            val top = box.top.coerceIn(0f, size.height)
+                            val right = box.right.coerceIn(0f, size.width)
+                            val bottom = box.bottom.coerceIn(0f, size.height)
+                            if (right > left && bottom > top) {
+                                drawRect(
+                                    color = Color(0xFF65E6A5),
+                                    topLeft = Offset(left, top),
+                                    size = androidx.compose.ui.geometry.Size(
+                                        right - left,
+                                        bottom - top
+                                    ),
+                                    style = Stroke(width = 2.5.dp.toPx())
+                                )
+                            }
+                        }
                         focusMarker?.let { point ->
                             drawCircle(
                                 color = Color.White,
@@ -367,6 +388,9 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                         onClick = {
                             blurEnabled = !blurEnabled
                             trackingStatus = if (blurEnabled) "Off" else "Searching…"
+                            trackedBox = null
+                            focusMarker = null
+                            focusStatus = "Tap the preview to focus"
                             cameraStatus = "Updating camera pipeline…"
                         },
                         modifier = Modifier.weight(1f)
@@ -480,15 +504,19 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
 
                         val activeAnalyzer = PortraitSegmentationAnalyzer(
                             callbackExecutor = analysisExecutor,
+                            previewView = previewView,
                             onMask = { bytes, width, height ->
                                 activeProcessor.submitMask(bytes, width, height)
                             },
                             onProgress = { count ->
                                 context.mainExecutor.execute { processedFrames = count }
                             },
-                            onTracking = { status ->
+                            onTracking = { status, box ->
                                 context.mainExecutor.execute {
-                                    if (blurEnabled) trackingStatus = status
+                                    if (blurEnabled) {
+                                        trackingStatus = status
+                                        trackedBox = box
+                                    }
                                 }
                             }
                         )
@@ -503,6 +531,10 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                             .also { it.setAnalyzer(analysisExecutor, activeAnalyzer) }
                         groupBuilder.addUseCase(analysis)
                     }
+
+                    // Sharing PreviewView's viewport keeps ImageAnalysis,
+                    // preview and video on the same visible sensor crop.
+                    previewView.viewPort?.let { groupBuilder.setViewPort(it) }
 
                     val boundCamera = provider.bindToLifecycle(
                         lifecycleOwner,
@@ -538,12 +570,24 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     }
 }
 
+private data class TrackedObjectBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+)
+
 private class PortraitSegmentationAnalyzer(
     private val callbackExecutor: ExecutorService,
+    private val previewView: PreviewView,
     private val onMask: (ByteArray, Int, Int) -> Unit,
     private val onProgress: (Int) -> Unit,
-    private val onTracking: (String) -> Unit
+    private val onTracking: (String, TrackedObjectBox?) -> Unit
 ) : ImageAnalysis.Analyzer {
+    private val imageTransformFactory = ImageProxyTransformFactory().apply {
+        setUsingCropRect(true)
+        setUsingRotationDegrees(true)
+    }
     private val segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
@@ -582,6 +626,11 @@ private class PortraitSegmentationAnalyzer(
         }
 
         val runObjectDetection = analyzedFrames++ % OBJECT_DETECTION_INTERVAL == 0
+        val analysisOutputTransform = if (runObjectDetection) {
+            runCatching { imageTransformFactory.getOutputTransform(imageProxy) }.getOrNull()
+        } else {
+            null
+        }
         val remainingTasks = AtomicInteger(if (runObjectDetection) 2 else 1)
         val finishTask: () -> Unit = {
             if (remainingTasks.decrementAndGet() == 0) {
@@ -635,23 +684,43 @@ private class PortraitSegmentationAnalyzer(
                     .addOnSuccessListener(callbackExecutor) { objects ->
                         if (closed.get()) return@addOnSuccessListener
                         val prominent = objects.firstOrNull()
-                        onTracking(
-                            when {
-                                prominent == null -> "No object detected"
-                                prominent.trackingId != null ->
-                                    "Tracking object #${prominent.trackingId}"
-                                else -> "Object detected"
+                        if (prominent == null) {
+                            onTracking("No object detected", null)
+                        } else {
+                            val status = prominent.trackingId?.let {
+                                "Tracking object #$it"
+                            } ?: "Object detected"
+                            val targetTransform = previewView.outputTransform
+                            val box = if (
+                                analysisOutputTransform != null && targetTransform != null
+                            ) {
+                                runCatching {
+                                    val rect = RectF(prominent.boundingBox)
+                                    CoordinateTransform(
+                                        analysisOutputTransform,
+                                        targetTransform
+                                    ).mapRect(rect)
+                                    TrackedObjectBox(
+                                        rect.left,
+                                        rect.top,
+                                        rect.right,
+                                        rect.bottom
+                                    )
+                                }.getOrNull()
+                            } else {
+                                null
                             }
-                        )
+                            onTracking(status, box)
+                        }
                     }
                     .addOnFailureListener(callbackExecutor) { error ->
                         android.util.Log.w("BlurVideo", "Object tracking failed", error)
-                        onTracking("Unavailable")
+                        onTracking("Unavailable", null)
                     }
                     .addOnCompleteListener(callbackExecutor) { finishTask() }
             } catch (error: Exception) {
                 android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
-                onTracking("Unavailable")
+                onTracking("Unavailable", null)
                 finishTask()
             }
         }
