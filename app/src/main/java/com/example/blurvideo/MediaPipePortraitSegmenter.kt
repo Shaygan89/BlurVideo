@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.ByteBufferExtractor
+import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
@@ -53,6 +54,7 @@ class MediaPipePortraitSegmenter(
     private data class PendingFrame(
         val sourceBitmap: Bitmap,
         val modelBitmap: Bitmap,
+        val modelImage: MPImage,
         val maskCallback: (ByteArray, Int, Int) -> Unit,
         val completion: () -> Unit
     )
@@ -100,9 +102,17 @@ class MediaPipePortraitSegmenter(
             return false
         }
 
-        val frame = PendingFrame(sourceBitmap, modelBitmap, onMask, onComplete)
+        val modelImage = try {
+            BitmapImageBuilder(modelBitmap).build()
+        } catch (error: Exception) {
+            if (!modelBitmap.isRecycled) modelBitmap.recycle()
+            Log.w(TAG, "Could not prepare MediaPipe input image", error)
+            return false
+        }
+        val frame = PendingFrame(sourceBitmap, modelBitmap, modelImage, onMask, onComplete)
         if (!pendingFrame.compareAndSet(null, frame)) {
-            modelBitmap.recycle()
+            runCatching { modelImage.close() }
+            if (!modelBitmap.isRecycled) modelBitmap.recycle()
             return false
         }
 
@@ -111,7 +121,7 @@ class MediaPipePortraitSegmenter(
         }
 
         return try {
-            activeModel.segmentAsync(BitmapImageBuilder(modelBitmap).build(), timestamp)
+            activeModel.segmentAsync(modelImage, timestamp)
             true
         } catch (error: Exception) {
             Log.w(TAG, "MediaPipe rejected frame; ML Kit fallback will be used", error)
@@ -178,12 +188,16 @@ class MediaPipePortraitSegmenter(
         }
     }
 
-    private fun handleResult(result: ImageSegmenterResult, inputImage: com.google.mediapipe.framework.image.MPImage) {
+    private fun handleResult(result: ImageSegmenterResult, inputImage: MPImage) {
         val frame = pendingFrame.getAndSet(null)
-        if (frame == null) return
+        val masks = result.confidenceMasks().orElse(null)
+        if (frame == null) {
+            masks?.forEach { mask -> runCatching { mask.close() } }
+            runCatching { inputImage.close() }
+            return
+        }
 
         try {
-            val masks = result.confidenceMasks().orElse(null)
             if (masks.isNullOrEmpty()) {
                 onFailure("Advanced model returned no confidence masks")
             } else {
@@ -215,8 +229,7 @@ class MediaPipePortraitSegmenter(
             Log.w(TAG, "Could not extract MediaPipe confidence mask", error)
             onFailure("Advanced mask processing failed; standard segmentation remains available")
         } finally {
-            result.confidenceMasks().orElse(null)?.forEach { mask ->
-                // Mask MPImages are owned by the result graph; close is best-effort.
+            masks?.forEach { mask ->
                 runCatching { mask.close() }
             }
             runCatching { inputImage.close() }
@@ -228,14 +241,22 @@ class MediaPipePortraitSegmenter(
         Log.w(TAG, "MediaPipe live segmentation error", error)
         val frame = pendingFrame.getAndSet(null)
         if (frame != null) releaseFrame(frame, invokeCompletion = true)
+        disableModel()
         onFailure("Advanced segmentation error · using standard person segmentation")
     }
 
     private fun releaseFrame(frame: PendingFrame, invokeCompletion: Boolean) {
+        runCatching { frame.modelImage.close() }
         if (frame.modelBitmap !== frame.sourceBitmap && !frame.modelBitmap.isRecycled) {
             frame.modelBitmap.recycle()
         }
         if (invokeCompletion) frame.completion()
+    }
+
+    private fun disableModel() {
+        model.getAndSet(null)?.let { active ->
+            runCatching { active.close() }
+        }
     }
 
     private fun makeUprightCopy(source: Bitmap, rotationDegrees: Int): Bitmap {
