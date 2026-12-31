@@ -213,13 +213,13 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     if (blurEnabled) {
                         val surface = checkNotNull(blurSurface)
                         val activeAnalyzer = PersonSegmentationAnalyzer(
-                            onFrame = { bitmap, mask, maskWidth, maskHeight ->
-                                surface.submitFrame(bitmap, mask, maskWidth, maskHeight)
+                            onFrame = { bitmap, mask, maskWidth, maskHeight, boxes ->
+                                surface.submitFrame(bitmap, mask, maskWidth, maskHeight, boxes)
                             },
                             onProgress = {
                                 context.mainExecutor.execute { processedFrames += 10 }
                             },
-                            onTracking = { status ->
+                            onTracking = { status, _ ->
                                 context.mainExecutor.execute {
                                     if (blurEnabled) trackingStatus = status
                                 }
@@ -272,7 +272,7 @@ private object AnalysisExecutor {
 private class PersonSegmentationAnalyzer(
     private val onFrame: (Bitmap, ByteArray, Int, Int) -> Unit,
     private val onProgress: () -> Unit,
-    private val onTracking: (String) -> Unit
+    private val onTracking: (String, List<TrackedObjectBox>) -> Unit
 ) : ImageAnalysis.Analyzer {
     private val segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
@@ -289,6 +289,7 @@ private class PersonSegmentationAnalyzer(
     )
     private val processing = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    @Volatile private var latestTrackingBoxes: List<TrackedObjectBox> = emptyList()
     private var completedFrames = 0
     private var analyzedFrames = 0
 
@@ -341,7 +342,13 @@ private class PersonSegmentationAnalyzer(
                             maskBytes[index] = (confidence * 255f).toInt().toByte()
                         }
 
-                        onFrame(uprightBitmap, maskBytes, maskWidth, maskHeight)
+                        onFrame(
+                            uprightBitmap,
+                            maskBytes,
+                            maskWidth,
+                            maskHeight,
+                            latestTrackingBoxes
+                        )
                         completedFrames++
                         if (completedFrames % 10 == 0) onProgress()
                     } catch (error: Exception) {
@@ -362,22 +369,46 @@ private class PersonSegmentationAnalyzer(
                 objectDetector.process(input)
                     .addOnSuccessListener { objects ->
                         if (closed.get()) return@addOnSuccessListener
+                        val rotation = imageProxy.imageInfo.rotationDegrees
+                        val uprightWidth = if (rotation == 90 || rotation == 270) {
+                            imageProxy.height
+                        } else {
+                            imageProxy.width
+                        }
+                        val uprightHeight = if (rotation == 90 || rotation == 270) {
+                            imageProxy.width
+                        } else {
+                            imageProxy.height
+                        }
+                        val boxes = objects.map { detected ->
+                            val rect = detected.boundingBox
+                            TrackedObjectBox(
+                                trackingId = detected.trackingId,
+                                left = (rect.left.toFloat() / uprightWidth).coerceIn(0f, 1f),
+                                top = (rect.top.toFloat() / uprightHeight).coerceIn(0f, 1f),
+                                right = (rect.right.toFloat() / uprightWidth).coerceIn(0f, 1f),
+                                bottom = (rect.bottom.toFloat() / uprightHeight).coerceIn(0f, 1f)
+                            )
+                        }
+                        latestTrackingBoxes = boxes
                         val prominent = objects.firstOrNull()
                         val status = when {
                             prominent == null -> "No object detected"
                             prominent.trackingId != null -> "Object #${prominent.trackingId}"
                             else -> "Object detected"
                         }
-                        onTracking(status)
+                        onTracking(status, boxes)
                     }
                     .addOnFailureListener { error ->
                         android.util.Log.w("BlurVideo", "Object tracking failed", error)
-                        onTracking("Unavailable")
+                        latestTrackingBoxes = emptyList()
+                        onTracking("Unavailable", emptyList())
                     }
                     .addOnCompleteListener { finishTask() }
             } catch (error: Exception) {
                 android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
-                onTracking("Unavailable")
+                latestTrackingBoxes = emptyList()
+                onTracking("Unavailable", emptyList())
                 finishTask()
             }
         }
