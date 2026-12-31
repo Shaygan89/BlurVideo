@@ -145,6 +145,12 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         ).setContentValues(values).build()
 
         try {
+            activeRecording = true
+            recordingStatus = if (withAudio) {
+                "Preparing recording…"
+            } else {
+                "Preparing silent recording…"
+            }
             var pending = capture.output.prepareRecording(context, output)
             if (withAudio) pending = pending.withAudioEnabled()
 
@@ -176,6 +182,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
             recordingReference.set(recording)
             recordingStatus = "Preparing recording…"
         } catch (error: Exception) {
+            activeRecording = false
             recordingStatus = "Could not start recording: ${error.message ?: "unknown error"}"
         }
     }
@@ -433,7 +440,6 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
             var cameraProvider: ProcessCameraProvider? = null
             var analyzer: PortraitSegmentationAnalyzer? = null
             var processor: PortraitBlurProcessor? = null
-            var effectExecutor: ExecutorService? = null
             var disposed = false
 
             val providerFuture = ProcessCameraProvider.getInstance(context)
@@ -465,10 +471,9 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     if (blurEnabled) {
                         val activeProcessor = PortraitBlurProcessor()
                         processor = activeProcessor
-                        effectExecutor = Executors.newSingleThreadExecutor()
                         val effect = PortraitBlurEffect(
                             CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
-                            checkNotNull(effectExecutor),
+                            context.mainExecutor,
                             activeProcessor
                         )
                         groupBuilder.addEffect(effect)
@@ -524,7 +529,6 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                 cameraProvider?.unbindAll()
                 analyzer?.close()
                 processor?.release()
-                effectExecutor?.shutdown()
                 camera = null
                 videoCapture = null
                 recordingReference.getAndSet(null)?.stop()
