@@ -78,6 +78,7 @@ import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -546,6 +547,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
 
                         val activeAnalyzer = PortraitSegmentationAnalyzer(
                             callbackExecutor = analysisExecutor,
+                            mainExecutor = context.mainExecutor,
                             previewView = previewView,
                             onMask = { bytes, width, height ->
                                 activeProcessor.submitMask(bytes, width, height)
@@ -622,6 +624,7 @@ private data class TrackedObjectBox(
 
 private class PortraitSegmentationAnalyzer(
     private val callbackExecutor: ExecutorService,
+    private val mainExecutor: Executor,
     private val previewView: PreviewView,
     private val onMask: (ByteArray, Int, Int) -> Unit,
     private val onProgress: (Int) -> Unit,
@@ -728,42 +731,55 @@ private class PortraitSegmentationAnalyzer(
                         if (closed.get()) return@addOnSuccessListener
                         val prominent = objects.firstOrNull()
                         if (prominent == null) {
-                            onTracking("No object detected", null)
+                            mainExecutor.execute {
+                                if (!closed.get()) onTracking("No object detected", null)
+                            }
                         } else {
                             val status = prominent.trackingId?.let {
                                 "Tracking object #$it"
                             } ?: "Object detected"
-                            val targetTransform = previewView.outputTransform
-                            val box = if (
-                                analysisOutputTransform != null && targetTransform != null
-                            ) {
-                                runCatching {
-                                    val rect = RectF(prominent.boundingBox)
-                                    CoordinateTransform(
-                                        analysisOutputTransform,
-                                        targetTransform
-                                    ).mapRect(rect)
-                                    TrackedObjectBox(
-                                        rect.left,
-                                        rect.top,
-                                        rect.right,
-                                        rect.bottom
-                                    )
-                                }.getOrNull()
-                            } else {
-                                null
+                            // PreviewView.outputTransform is a main-thread-only
+                            // API. Do this small UI-coordinate mapping on main,
+                            // not inside ML Kit's background completion callback.
+                            val detectedBounds = RectF(prominent.boundingBox)
+                            mainExecutor.execute {
+                                if (closed.get()) return@execute
+                                val targetTransform = previewView.outputTransform
+                                val box = if (
+                                    analysisOutputTransform != null && targetTransform != null
+                                ) {
+                                    runCatching {
+                                        val rect = RectF(detectedBounds)
+                                        CoordinateTransform(
+                                            analysisOutputTransform,
+                                            targetTransform
+                                        ).mapRect(rect)
+                                        TrackedObjectBox(
+                                            rect.left,
+                                            rect.top,
+                                            rect.right,
+                                            rect.bottom
+                                        )
+                                    }.getOrNull()
+                                } else {
+                                    null
+                                }
+                                onTracking(status, box)
                             }
-                            onTracking(status, box)
                         }
                     }
                     .addOnFailureListener(callbackExecutor) { error ->
                         android.util.Log.w("BlurVideo", "Object tracking failed", error)
-                        onTracking("Unavailable", null)
+                        mainExecutor.execute {
+                            if (!closed.get()) onTracking("Unavailable", null)
+                        }
                     }
                     .addOnCompleteListener(callbackExecutor) { finishTask() }
             } catch (error: Exception) {
                 android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
-                onTracking("Unavailable", null)
+                mainExecutor.execute {
+                    if (!closed.get()) onTracking("Unavailable", null)
+                }
                 finishTask()
             }
         }
