@@ -213,14 +213,19 @@ class MediaPipePortraitSegmenter(
 
                 val pixelCount = width * height
                 if (values.remaining() >= pixelCount) {
-                    val foreground = ByteArray(pixelCount)
+                    val modelMask = ByteArray(pixelCount)
                     for (index in 0 until pixelCount) {
                         val backgroundConfidence = values.get(index).coerceIn(0f, 1f)
-                        foreground[index] = (
+                        modelMask[index] = (
                             (1f - backgroundConfidence) * 255f + 0.5f
                         ).toInt().coerceIn(0, 255).toByte()
                     }
-                    frame.maskCallback(foreground, width, height)
+                    val inputWidth = frame.modelBitmap.width
+                    val inputHeight = frame.modelBitmap.height
+                    val foreground = resizeMask(
+                        modelMask, width, height, inputWidth, inputHeight
+                    )
+                    frame.maskCallback(foreground, inputWidth, inputHeight)
                 } else {
                     onFailure("Advanced model returned an incomplete mask")
                 }
@@ -232,9 +237,45 @@ class MediaPipePortraitSegmenter(
             masks?.forEach { mask ->
                 runCatching { mask.close() }
             }
-            runCatching { inputImage.close() }
+            if (inputImage !== frame.modelImage) runCatching { inputImage.close() }
             releaseFrame(frame, invokeCompletion = true)
         }
+    }
+
+    private fun resizeMask(
+        source: ByteArray,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int
+    ): ByteArray {
+        if (sourceWidth == targetWidth && sourceHeight == targetHeight) return source
+        val output = ByteArray(targetWidth * targetHeight)
+        val scaleX = sourceWidth.toFloat() / targetWidth
+        val scaleY = sourceHeight.toFloat() / targetHeight
+        for (y in 0 until targetHeight) {
+            val sy = ((y + 0.5f) * scaleY - 0.5f)
+                .coerceIn(0f, (sourceHeight - 1).toFloat())
+            val y0 = sy.toInt()
+            val y1 = (y0 + 1).coerceAtMost(sourceHeight - 1)
+            val fy = sy - y0
+            for (x in 0 until targetWidth) {
+                val sx = ((x + 0.5f) * scaleX - 0.5f)
+                    .coerceIn(0f, (sourceWidth - 1).toFloat())
+                val x0 = sx.toInt()
+                val x1 = (x0 + 1).coerceAtMost(sourceWidth - 1)
+                val fx = sx - x0
+                val a = source[y0 * sourceWidth + x0].toInt() and 0xFF
+                val b = source[y0 * sourceWidth + x1].toInt() and 0xFF
+                val c = source[y1 * sourceWidth + x0].toInt() and 0xFF
+                val d = source[y1 * sourceWidth + x1].toInt() and 0xFF
+                val top = a + (b - a) * fx
+                val bottom = c + (d - c) * fx
+                output[y * targetWidth + x] =
+                    (top + (bottom - top) * fy).toInt().coerceIn(0,255).toByte()
+            }
+        }
+        return output
     }
 
     private fun handleError(error: RuntimeException) {

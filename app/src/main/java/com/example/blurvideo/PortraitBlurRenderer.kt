@@ -32,6 +32,13 @@ private data class MaskFrame(
     val sequence: Long
 )
 
+private data class DepthFrame(
+    val bytes: ByteArray,
+    val width: Int,
+    val height: Int,
+    val sequence: Long
+)
+
 /**
  * CameraX GPU effect processor.
  *
@@ -46,8 +53,11 @@ class PortraitBlurProcessor : SurfaceProcessor {
     private val glExecutor = Executor { command -> glHandler.post(command) }
     private val released = AtomicBoolean(false)
     private val latestMask = AtomicReference<MaskFrame?>(null)
+    private val latestDepth = AtomicReference<DepthFrame?>(null)
     private var maskSequence = 0L
     private var uploadedMaskSequence = -1L
+    private var depthSequence = 0L
+    private var uploadedDepthSequence = -1L
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglConfig: EGLConfig? = null
@@ -70,15 +80,20 @@ class PortraitBlurProcessor : SurfaceProcessor {
     private var textureBlurProgram = 0
     private var compositeProgram = 0
     private var maskTexture = 0
+    private var depthTexture = 0
     private var blurTextures = IntArray(2)
     private var blurFramebuffers = IntArray(2)
 
     private var maskWidth = 0
     private var maskHeight = 0
+    private var depthWidth = 0
+    private var depthHeight = 0
     private var blurWidth = 0
     private var blurHeight = 0
     private var maskUploadBuffer: ByteBuffer? = null
+    private var depthUploadBuffer: ByteBuffer? = null
     private var hasMask = false
+    private var hasDepth = false
 
     private val quadData = floatArrayOf(
         -1f, -1f, 0f, 0f,
@@ -112,16 +127,28 @@ class PortraitBlurProcessor : SurfaceProcessor {
     private var compositeCameraLocation = -1
     private var compositeBlurLocation = -1
     private var compositeMaskLocation = -1
+    private var compositeDepthLocation = -1
     private var compositeCameraMatrixLocation = -1
     private var compositeBlurMatrixLocation = -1
     private var compositeMaskTexelLocation = -1
     private var compositeHasMaskLocation = -1
+    private var compositeHasDepthLocation = -1
 
     /** Called by ImageAnalysis; the GL thread uploads the newest mask once. */
     fun submitMask(bytes: ByteArray, width: Int, height: Int) {
         if (released.get() || width <= 0 || height <= 0 || bytes.size != width * height) return
         val sequence = synchronized(this) { ++maskSequence }
         latestMask.set(MaskFrame(bytes, width, height, sequence))
+    }
+
+    fun submitDepth(bytes: ByteArray, width: Int, height: Int) {
+        if (released.get() || width <= 0 || height <= 0 || bytes.size != width * height) return
+        val sequence = synchronized(this) { ++depthSequence }
+        latestDepth.set(DepthFrame(bytes, width, height, sequence))
+    }
+
+    fun clearDepth() {
+        latestDepth.set(null)
     }
 
     override fun onInputSurface(request: SurfaceRequest) {
@@ -208,6 +235,7 @@ class PortraitBlurProcessor : SurfaceProcessor {
         val size = inputSize ?: return
         try {
             uploadLatestMask()
+            uploadLatestDepth()
             if (hasMask) {
                 ensureBlurTargets(size.width, size.height)
                 renderHorizontalBlur()
@@ -322,12 +350,15 @@ class PortraitBlurProcessor : SurfaceProcessor {
         compositeCameraLocation = GLES20.glGetUniformLocation(compositeProgram, "uCamera")
         compositeBlurLocation = GLES20.glGetUniformLocation(compositeProgram, "uBlurred")
         compositeMaskLocation = GLES20.glGetUniformLocation(compositeProgram, "uMask")
+        compositeDepthLocation = GLES20.glGetUniformLocation(compositeProgram, "uDepth")
         compositeCameraMatrixLocation = GLES20.glGetUniformLocation(compositeProgram, "uCameraMatrix")
         compositeBlurMatrixLocation = GLES20.glGetUniformLocation(compositeProgram, "uBlurMatrix")
         compositeMaskTexelLocation = GLES20.glGetUniformLocation(compositeProgram, "uMaskTexel")
         compositeHasMaskLocation = GLES20.glGetUniformLocation(compositeProgram, "uHasMask")
+        compositeHasDepthLocation = GLES20.glGetUniformLocation(compositeProgram, "uHasDepth")
 
         maskTexture = createTexture2D()
+        depthTexture = createTexture2D()
         eglReady = true
     }
 
@@ -425,6 +456,44 @@ class PortraitBlurProcessor : SurfaceProcessor {
         }
         uploadedMaskSequence = frame.sequence
         hasMask = true
+    }
+
+    private fun uploadLatestDepth() {
+        val frame = latestDepth.get() ?: run {
+            hasDepth = false
+            return
+        }
+        if (frame.sequence == uploadedDepthSequence) return
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
+        var buffer = depthUploadBuffer
+        if (buffer == null || buffer.capacity() != frame.bytes.size) {
+            buffer = ByteBuffer.allocateDirect(frame.bytes.size).order(ByteOrder.nativeOrder())
+            depthUploadBuffer = buffer
+        }
+        buffer.clear()
+        buffer.put(frame.bytes)
+        buffer.position(0)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+
+        if (frame.width != depthWidth || frame.height != depthHeight) {
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+                frame.width, frame.height, 0,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buffer
+            )
+            depthWidth = frame.width
+            depthHeight = frame.height
+        } else {
+            GLES20.glTexSubImage2D(
+                GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                frame.width, frame.height,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buffer
+            )
+        }
+        uploadedDepthSequence = frame.sequence
+        hasDepth = true
     }
 
     private fun ensureBlurTargets(sourceWidth: Int, sourceHeight: Int) {
@@ -530,6 +599,10 @@ class PortraitBlurProcessor : SurfaceProcessor {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
         GLES20.glUniform1i(compositeMaskLocation, 2)
 
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
+        GLES20.glUniform1i(compositeDepthLocation, 3)
+
         GLES20.glUniformMatrix4fv(
             compositeCameraMatrixLocation, 1, false, outputMatrix, 0
         )
@@ -542,6 +615,7 @@ class PortraitBlurProcessor : SurfaceProcessor {
             1f / maskHeight.coerceAtLeast(1)
         )
         GLES20.glUniform1f(compositeHasMaskLocation, if (hasMask) 1f else 0f)
+        GLES20.glUniform1f(compositeHasDepthLocation, if (hasDepth) 1f else 0f)
 
         drawQuad(compositePositionLocation, compositeCoordLocation)
     }
@@ -627,6 +701,9 @@ class PortraitBlurProcessor : SurfaceProcessor {
                     }
                     if (maskTexture != 0) {
                         GLES20.glDeleteTextures(1, intArrayOf(maskTexture), 0)
+                    }
+                    if (depthTexture != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(depthTexture), 0)
                     }
                     val programs = intArrayOf(
                         externalBlurProgram, textureBlurProgram, compositeProgram
@@ -749,8 +826,10 @@ class PortraitBlurProcessor : SurfaceProcessor {
             uniform samplerExternalOES uCamera;
             uniform sampler2D uBlurred;
             uniform sampler2D uMask;
+            uniform sampler2D uDepth;
             uniform vec2 uMaskTexel;
             uniform float uHasMask;
+            uniform float uHasDepth;
 
             void main() {
                 vec3 sharp = texture2D(uCamera, vCameraCoord).rgb;
@@ -786,9 +865,8 @@ class PortraitBlurProcessor : SurfaceProcessor {
                 float confidence = max(softMask, expandedMask * 0.92);
                 float foreground = smoothstep(0.27, 0.64, confidence);
 
-                // This is a relative, mask-distance depth profile, not metric
-                // depth: nearby background gets a little less defocus while
-                // distant background receives the full portrait blur.
+                // Segmentation-distance fallback when the learned depth model
+                // is not ready or the device cannot run LiteRT GPU inference.
                 float nearbySubject = max(
                     texture2D(uMask, vBlurCoord + vec2(t.x * 8.0, 0.0)).r,
                     max(
@@ -800,8 +878,16 @@ class PortraitBlurProcessor : SurfaceProcessor {
                     )
                 );
                 float relativeBackgroundDepth = clamp(1.0 - nearbySubject, 0.0, 1.0);
-                float depthFalloff = smoothstep(0.15, 0.85, relativeBackgroundDepth);
-                float blurStrength = mix(0.78, 1.0, depthFalloff);
+                float fallbackBlur = mix(
+                    0.72, 1.0, smoothstep(0.15, 0.85, relativeBackgroundDepth)
+                );
+
+                // MiDaS provides a per-pixel far-background score (0..1).
+                float farBackground = texture2D(uDepth, vBlurCoord).r;
+                float learnedDepthBlur = mix(
+                    0.58, 1.0, smoothstep(0.08, 0.82, farBackground)
+                );
+                float blurStrength = mix(fallbackBlur, learnedDepthBlur, uHasDepth);
                 float blurAmount = (1.0 - foreground) * blurStrength;
 
                 gl_FragColor = vec4(mix(sharp, blurred, blurAmount), 1.0);

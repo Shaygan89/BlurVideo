@@ -48,6 +48,8 @@ dependencies {
     implementation(libs.mlkit.selfie.segmentation)
     implementation(libs.mlkit.vision.objects)
     implementation(libs.mediapipe.tasks.vision)
+    implementation(libs.litert)
+    implementation(libs.litert.gpu)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)

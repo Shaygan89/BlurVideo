@@ -119,6 +119,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     var recordingStatus by remember { mutableStateOf("Ready to record") }
     var trackingStatus by remember { mutableStateOf("Off") }
     var segmentationEngineStatus by remember { mutableStateOf("Off") }
+    var depthEngineStatus by remember { mutableStateOf("Off") }
     var cameraStatus by remember { mutableStateOf("Starting camera…") }
     var focusStatus by remember { mutableStateOf("Tap the preview to focus") }
     var focusMarker by remember { mutableStateOf<Offset?>(null) }
@@ -400,7 +401,12 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                 )
                 if (blurEnabled) {
                     Text(
-                        "Depth falloff: estimated from subject distance, not measured scene depth",
+                        "Depth model: $depthEngineStatus",
+                        color = Color(0xFF9BA8BC),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "Depth is relative, not measured in metres",
                         color = Color(0xFF9BA8BC),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -422,6 +428,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                             blurEnabled = !blurEnabled
                             trackingStatus = if (blurEnabled) "Off" else "Searching…"
                             segmentationEngineStatus = if (blurEnabled) "Off" else "Loading detailed segmentation…"
+                            depthEngineStatus = if (blurEnabled) "Off" else "Loading MiDaS depth model…"
                             trackedBox = null
                             focusMarker = null
                             focusStatus = "Tap the preview to focus"
@@ -588,6 +595,13 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                                             segmentationEngineStatus = status
                                         }
                                     },
+                                    onDepthStatus = { status ->
+                                        context.mainExecutor.execute { depthEngineStatus = status }
+                                    },
+                                    onDepth = { bytes, width, height ->
+                                        if (bytes == null) activeProcessor.clearDepth()
+                                        else activeProcessor.submitDepth(bytes, width, height)
+                                    },
                                     onMask = { bytes, width, height ->
                                         activeProcessor.submitMask(bytes, width, height)
                                     },
@@ -673,6 +687,8 @@ private class PortraitSegmentationAnalyzer(
     private val mainExecutor: Executor,
     private val previewView: PreviewView,
     private val onEngineStatus: (String) -> Unit,
+    private val onDepthStatus: (String) -> Unit,
+    private val onDepth: (ByteArray?, Int, Int) -> Unit,
     private val onMask: (ByteArray, Int, Int) -> Unit,
     private val onProgress: (Int) -> Unit,
     private val onTracking: (String, TrackedObjectBox?) -> Unit
@@ -686,6 +702,11 @@ private class PortraitSegmentationAnalyzer(
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
             .enableRawSizeMask()
             .build()
+    )
+    private val depthEstimator = MiDaSDepthEstimator(
+        context = context,
+        onStatus = onDepthStatus,
+        onDepth = onDepth
     )
     private val advancedSegmenter = MediaPipePortraitSegmenter(
         context = context,
@@ -772,6 +793,14 @@ private class PortraitSegmentationAnalyzer(
                 )
                 onMask(stableMask, sensorMask.width, sensorMask.height)
                 completedFrames++
+                if (completedFrames % DEPTH_INTERVAL == 0) {
+                    depthEstimator.submit(
+                        bitmap,
+                        stableMask,
+                        sensorMask.width,
+                        sensorMask.height
+                    )
+                }
                 if (completedFrames % 10 == 0) onProgress(completedFrames)
             } catch (error: Exception) {
                 android.util.Log.w("BlurVideo", "Unable to prepare segmentation mask", error)
@@ -1033,6 +1062,7 @@ private class PortraitSegmentationAnalyzer(
 
     fun close() {
         if (closed.compareAndSet(false, true)) {
+            depthEstimator.close()
             advancedSegmenter.close()
             segmenter.close()
             objectDetector.close()
@@ -1049,6 +1079,7 @@ private class PortraitSegmentationAnalyzer(
 
     companion object {
         private const val OBJECT_DETECTION_INTERVAL = 2
+        private const val DEPTH_INTERVAL = 4
     }
 }
 
