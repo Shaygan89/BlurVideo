@@ -209,7 +209,7 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
                 }
 
                 vec4 sharp = texture2D(uCamera, uv);
-                vec2 d = uTexel * 3.0;
+                vec2 d = uTexel * 8.0;
                 vec3 blur = sharp.rgb * 0.20;
                 blur += texture2D(uCamera, uv + vec2( d.x, 0.0)).rgb * 0.10;
                 blur += texture2D(uCamera, uv + vec2(-d.x, 0.0)).rgb * 0.10;
