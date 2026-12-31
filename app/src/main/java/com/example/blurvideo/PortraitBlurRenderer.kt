@@ -659,7 +659,7 @@ class PortraitBlurProcessor : SurfaceProcessor {
     companion object {
         private const val TAG = "PortraitBlurProcessor"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
-        private const val BLUR_RADIUS = 1.65f
+        private const val BLUR_RADIUS = 3.6f
 
         private const val BLUR_EXTERNAL_VERTEX = """
             attribute vec2 aPosition;
@@ -761,22 +761,50 @@ class PortraitBlurProcessor : SurfaceProcessor {
                     return;
                 }
 
-                float confidence = texture2D(uMask, vBlurCoord).r * 0.50;
-                confidence += texture2D(
-                    uMask, vBlurCoord + vec2(uMaskTexel.x, 0.0)
-                ).r * 0.125;
-                confidence += texture2D(
-                    uMask, vBlurCoord - vec2(uMaskTexel.x, 0.0)
-                ).r * 0.125;
-                confidence += texture2D(
-                    uMask, vBlurCoord + vec2(0.0, uMaskTexel.y)
-                ).r * 0.125;
-                confidence += texture2D(
-                    uMask, vBlurCoord - vec2(0.0, uMaskTexel.y)
-                ).r * 0.125;
+                vec2 t = uMaskTexel;
+                float m00 = texture2D(uMask, vBlurCoord + vec2(-t.x, -t.y)).r;
+                float m10 = texture2D(uMask, vBlurCoord + vec2( 0.0, -t.y)).r;
+                float m20 = texture2D(uMask, vBlurCoord + vec2( t.x, -t.y)).r;
+                float m01 = texture2D(uMask, vBlurCoord + vec2(-t.x,  0.0)).r;
+                float m11 = texture2D(uMask, vBlurCoord).r;
+                float m21 = texture2D(uMask, vBlurCoord + vec2( t.x,  0.0)).r;
+                float m02 = texture2D(uMask, vBlurCoord + vec2(-t.x,  t.y)).r;
+                float m12 = texture2D(uMask, vBlurCoord + vec2( 0.0,  t.y)).r;
+                float m22 = texture2D(uMask, vBlurCoord + vec2( t.x,  t.y)).r;
 
-                float foreground = smoothstep(0.34, 0.66, confidence);
-                gl_FragColor = vec4(mix(blurred, sharp, foreground), 1.0);
+                // A 3x3 Gaussian smooths confidence transitions; a tiny
+                // one-pixel dilation protects fine edges from background halos.
+                float softMask = (
+                    m00 + 2.0 * m10 + m20 +
+                    2.0 * m01 + 4.0 * m11 + 2.0 * m21 +
+                    m02 + 2.0 * m12 + m22
+                ) * 0.0625;
+                float expandedMask = max(
+                    m11,
+                    max(max(m01, m21), max(m10, m12))
+                );
+                float confidence = max(softMask, expandedMask * 0.92);
+                float foreground = smoothstep(0.27, 0.64, confidence);
+
+                // This is a relative, mask-distance depth profile, not metric
+                // depth: nearby background gets a little less defocus while
+                // distant background receives the full portrait blur.
+                float nearbySubject = max(
+                    texture2D(uMask, vBlurCoord + vec2(t.x * 8.0, 0.0)).r,
+                    max(
+                        texture2D(uMask, vBlurCoord - vec2(t.x * 8.0, 0.0)).r,
+                        max(
+                            texture2D(uMask, vBlurCoord + vec2(0.0, t.y * 8.0)).r,
+                            texture2D(uMask, vBlurCoord - vec2(0.0, t.y * 8.0)).r
+                        )
+                    )
+                );
+                float relativeBackgroundDepth = clamp(1.0 - nearbySubject, 0.0, 1.0);
+                float depthFalloff = smoothstep(0.15, 0.85, relativeBackgroundDepth);
+                float blurStrength = mix(0.78, 1.0, depthFalloff);
+                float blurAmount = (1.0 - foreground) * blurStrength;
+
+                gl_FragColor = vec4(mix(sharp, blurred, blurAmount), 1.0);
             }
         """
     }

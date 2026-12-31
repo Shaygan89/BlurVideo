@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Rational
 import android.util.Size
 import android.view.MotionEvent
 import android.view.Surface
@@ -21,6 +22,7 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -84,6 +86,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -387,6 +390,13 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
                 )
+                if (blurEnabled) {
+                    Text(
+                        "Depth falloff: estimated from subject distance, not measured scene depth",
+                        color = Color(0xFF9BA8BC),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 Text(
                     "Focus: $focusStatus",
                     color = Color(0xFF9BA8BC),
@@ -498,106 +508,126 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                 try {
                     val provider = providerFuture.get()
                     cameraProvider = provider
-                    provider.unbindAll()
 
-                    val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
-                    val preview = Preview.Builder()
-                        .setTargetRotation(rotation)
-                        .build()
-                        .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
-                    // FHD recording; the blur passes themselves run at half resolution.
-                    // Do not keep the encoder output active during preview-only
-                    // use. It is attached only after the user presses Record.
-                    val video = if (recordingRequested) {
-                        val recorder = Recorder.Builder()
-                            .setQualitySelector(QualitySelector.from(Quality.FHD))
-                            .build()
-                        VideoCapture.Builder(recorder)
-                            .setTargetRotation(rotation)
-                            .build()
-                    } else {
-                        null
-                    }
-
-                    val groupBuilder = UseCaseGroup.Builder()
-                        .addUseCase(preview)
-                    video?.let { groupBuilder.addUseCase(it) }
-
-                    // Share the same sensor crop across Preview, VideoCapture
-                    // and ImageAnalysis so the segmentation mask stays aligned.
-                    previewView.viewPort?.let { groupBuilder.setViewPort(it) }
-
-                    if (blurEnabled) {
-                        val activeProcessor = PortraitBlurProcessor()
-                        processor = activeProcessor
-                        val effectTargets = if (video != null) {
-                            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
-                        } else {
-                            CameraEffect.PREVIEW
+                    // Wait for PreviewView to be measured before binding. A null
+                    // PreviewView.viewPort silently leaves ImageAnalysis with a
+                    // different crop from the visible FILL_CENTER preview.
+                    fun bindWhenPreviewIsReady() {
+                        if (disposed) return
+                        if (previewView.width <= 0 || previewView.height <= 0) {
+                            previewView.postOnAnimation { bindWhenPreviewIsReady() }
+                            return
                         }
-                        val effect = PortraitBlurEffect(
-                            effectTargets,
-                            context.mainExecutor,
-                            activeProcessor
-                        ) { error ->
-                            cameraStatus = "Blur pipeline failed: ${error.message ?: error.javaClass.simpleName}"
-                        }
-                        groupBuilder.addEffect(effect)
 
-                        val activeAnalyzer = PortraitSegmentationAnalyzer(
-                            callbackExecutor = analysisExecutor,
-                            mainExecutor = context.mainExecutor,
-                            previewView = previewView,
-                            onMask = { bytes, width, height ->
-                                activeProcessor.submitMask(bytes, width, height)
-                            },
-                            onProgress = { count ->
-                                context.mainExecutor.execute { processedFrames = count }
-                            },
-                            onTracking = { status, box ->
-                                context.mainExecutor.execute {
-                                    if (blurEnabled) {
-                                        trackingStatus = status
-                                        trackedBox = box
-                                    }
-                                }
+                        try {
+                            provider.unbindAll()
+                            val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
+                            val viewPort = ViewPort.Builder(
+                                Rational(previewView.width, previewView.height),
+                                rotation
+                            )
+                                .setScaleType(ViewPort.FILL_CENTER)
+                                .build()
+
+                            val preview = Preview.Builder()
+                                .setTargetRotation(rotation)
+                                .build()
+                                .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+                            // FHD recording; blur stays GPU accelerated. Attach the
+                            // encoder output only while recording is requested.
+                            val video = if (recordingRequested) {
+                                val recorder = Recorder.Builder()
+                                    .setQualitySelector(QualitySelector.from(Quality.FHD))
+                                    .build()
+                                VideoCapture.Builder(recorder)
+                                    .setTargetRotation(rotation)
+                                    .build()
+                            } else {
+                                null
                             }
-                        )
-                        analyzer = activeAnalyzer
 
-                        val analysis = ImageAnalysis.Builder()
-                            .setTargetResolution(Size(640, 480))
-                            .setTargetRotation(rotation)
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                            .build()
-                            .also { it.setAnalyzer(analysisExecutor, activeAnalyzer) }
-                        groupBuilder.addUseCase(analysis)
+                            val groupBuilder = UseCaseGroup.Builder()
+                            groupBuilder.setViewPort(viewPort)
+                            groupBuilder.addUseCase(preview)
+                            video?.let { groupBuilder.addUseCase(it) }
+
+                            if (blurEnabled) {
+                                val activeProcessor = PortraitBlurProcessor()
+                                processor = activeProcessor
+                                val effectTargets = if (video != null) {
+                                    CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+                                } else {
+                                    CameraEffect.PREVIEW
+                                }
+                                val effect = PortraitBlurEffect(
+                                    effectTargets,
+                                    context.mainExecutor,
+                                    activeProcessor
+                                ) { error ->
+                                    cameraStatus = "Blur pipeline failed: ${error.message ?: error.javaClass.simpleName}"
+                                }
+                                groupBuilder.addEffect(effect)
+
+                                val activeAnalyzer = PortraitSegmentationAnalyzer(
+                                    callbackExecutor = analysisExecutor,
+                                    mainExecutor = context.mainExecutor,
+                                    previewView = previewView,
+                                    onMask = { bytes, width, height ->
+                                        activeProcessor.submitMask(bytes, width, height)
+                                    },
+                                    onProgress = { count ->
+                                        context.mainExecutor.execute { processedFrames = count }
+                                    },
+                                    onTracking = { status, box ->
+                                        context.mainExecutor.execute {
+                                            if (blurEnabled) {
+                                                trackingStatus = status
+                                                trackedBox = box
+                                            }
+                                        }
+                                    }
+                                )
+                                analyzer = activeAnalyzer
+
+                                val analysis = ImageAnalysis.Builder()
+                                    .setTargetResolution(Size(640, 480))
+                                    .setTargetRotation(rotation)
+                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                                    .build()
+                                    .also { it.setAnalyzer(analysisExecutor, activeAnalyzer) }
+                                groupBuilder.addUseCase(analysis)
+                            }
+
+                            val boundCamera = provider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                groupBuilder.build()
+                            )
+                            camera = boundCamera
+                            videoCapture = video
+                            cameraStatus = if (blurEnabled) {
+                                "Camera ready · aligned blur pipeline enabled"
+                            } else {
+                                "Camera ready"
+                            }
+                        } catch (error: Exception) {
+                            cameraStatus = "Camera setup failed: ${error.message ?: "unknown error"}"
+                            camera = null
+                            videoCapture = null
+                            recordingRequested = false
+                            android.util.Log.e("BlurVideo", "Unable to bind camera use cases", error)
+                        }
                     }
 
-                    // Sharing PreviewView's viewport keeps ImageAnalysis,
-                    // preview and video on the same visible sensor crop.
-                    previewView.viewPort?.let { groupBuilder.setViewPort(it) }
-
-                    val boundCamera = provider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        groupBuilder.build()
-                    )
-                    camera = boundCamera
-                    videoCapture = video
-                    cameraStatus = if (blurEnabled) {
-                        "Camera ready · blur effect enabled"
-                    } else {
-                        "Camera ready"
-                    }
+                    bindWhenPreviewIsReady()
                 } catch (error: Exception) {
                     cameraStatus = "Camera setup failed: ${error.message ?: "unknown error"}"
                     camera = null
                     videoCapture = null
                     recordingRequested = false
-                    android.util.Log.e("BlurVideo", "Unable to bind camera use cases", error)
+                    android.util.Log.e("BlurVideo", "Unable to get camera provider", error)
                 }
             }, context.mainExecutor)
 
@@ -643,12 +673,20 @@ private class PortraitSegmentationAnalyzer(
     private val objectDetector = ObjectDetection.getClient(
         ObjectDetectorOptions.Builder()
             .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+            .enableClassification()
             .build()
     )
     private val processing = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private var completedFrames = 0
     private var analyzedFrames = 0
+    private var hasTrackedObject = false
+    private var previousMask: ByteArray? = null
+    private var previousMaskWidth = 0
+    private var previousMaskHeight = 0
+    private var smoothedTrackingBox: TrackedObjectBox? = null
+    private var lastTrackingId: Int? = null
+    private var missedObjectFrames = 0
 
     override fun analyze(imageProxy: androidx.camera.core.ImageProxy) {
         val mediaImage = imageProxy.image
@@ -671,7 +709,8 @@ private class PortraitSegmentationAnalyzer(
             return
         }
 
-        val runObjectDetection = analyzedFrames++ % OBJECT_DETECTION_INTERVAL == 0
+        val runObjectDetection = !hasTrackedObject ||
+            analyzedFrames++ % OBJECT_DETECTION_INTERVAL == 0
         val analysisOutputTransform = if (runObjectDetection) {
             runCatching { imageTransformFactory.getOutputTransform(imageProxy) }.getOrNull()
         } else {
@@ -708,7 +747,12 @@ private class PortraitSegmentationAnalyzer(
                             maskHeight,
                             rotation
                         )
-                        onMask(sensorMask.bytes, sensorMask.width, sensorMask.height)
+                        val stableMask = stabilizeMask(
+                            sensorMask.bytes,
+                            sensorMask.width,
+                            sensorMask.height
+                        )
+                        onMask(stableMask, sensorMask.width, sensorMask.height)
                         completedFrames++
                         if (completedFrames % 10 == 0) onProgress(completedFrames)
                     } catch (error: Exception) {
@@ -731,21 +775,36 @@ private class PortraitSegmentationAnalyzer(
                         if (closed.get()) return@addOnSuccessListener
                         val prominent = objects.firstOrNull()
                         if (prominent == null) {
+                            hasTrackedObject = false
                             mainExecutor.execute {
-                                if (!closed.get()) onTracking("No object detected", null)
+                                if (closed.get()) return@execute
+                                if (smoothedTrackingBox != null && missedObjectFrames < 2) {
+                                    missedObjectFrames++
+                                    onTracking("Reacquiring object…", smoothedTrackingBox)
+                                } else {
+                                    missedObjectFrames = 0
+                                    smoothedTrackingBox = null
+                                    lastTrackingId = null
+                                    onTracking("No object detected", null)
+                                }
                             }
                         } else {
-                            val status = prominent.trackingId?.let {
-                                "Tracking object #$it"
-                            } ?: "Object detected"
+                            hasTrackedObject = true
+                            val trackingId = prominent.trackingId
+                            val label = prominent.labels
+                                .maxByOrNull { it.confidence }
+                                ?.text
+                            val status = buildString {
+                                append(trackingId?.let { "Tracking object #$it" } ?: "Object detected")
+                                if (!label.isNullOrBlank()) append(" · ").append(label)
+                            }
                             // PreviewView.outputTransform is a main-thread-only
-                            // API. Do this small UI-coordinate mapping on main,
-                            // not inside ML Kit's background completion callback.
+                            // API. Map and lightly smooth the box on main.
                             val detectedBounds = RectF(prominent.boundingBox)
                             mainExecutor.execute {
                                 if (closed.get()) return@execute
                                 val targetTransform = previewView.outputTransform
-                                val box = if (
+                                val rawBox = if (
                                     analysisOutputTransform != null && targetTransform != null
                                 ) {
                                     runCatching {
@@ -764,14 +823,41 @@ private class PortraitSegmentationAnalyzer(
                                 } else {
                                     null
                                 }
+                                val box = rawBox?.let { current ->
+                                    val previous = if (lastTrackingId == trackingId) {
+                                        smoothedTrackingBox
+                                    } else {
+                                        null
+                                    }
+                                    val result = if (previous == null) {
+                                        current
+                                    } else {
+                                        TrackedObjectBox(
+                                            previous.left * 0.35f + current.left * 0.65f,
+                                            previous.top * 0.35f + current.top * 0.65f,
+                                            previous.right * 0.35f + current.right * 0.65f,
+                                            previous.bottom * 0.35f + current.bottom * 0.65f
+                                        )
+                                    }
+                                    smoothedTrackingBox = result
+                                    result
+                                }
+                                lastTrackingId = trackingId
+                                missedObjectFrames = 0
+                                if (box == null) smoothedTrackingBox = null
                                 onTracking(status, box)
                             }
                         }
                     }
                     .addOnFailureListener(callbackExecutor) { error ->
                         android.util.Log.w("BlurVideo", "Object tracking failed", error)
+                        hasTrackedObject = false
                         mainExecutor.execute {
-                            if (!closed.get()) onTracking("Unavailable", null)
+                            if (!closed.get()) {
+                                smoothedTrackingBox = null
+                                lastTrackingId = null
+                                onTracking("Unavailable", null)
+                            }
                         }
                     }
                     .addOnCompleteListener(callbackExecutor) { finishTask() }
@@ -783,6 +869,44 @@ private class PortraitSegmentationAnalyzer(
                 finishTask()
             }
         }
+    }
+
+    /**
+     * Reduce one-frame confidence flicker while responding quickly to real
+     * silhouette changes. Large deltas use a high new-frame weight to avoid
+     * leaving a long ghost behind a moving person.
+     */
+    private fun stabilizeMask(bytes: ByteArray, width: Int, height: Int): ByteArray {
+        val previous = previousMask
+        if (
+            previous == null ||
+            previous.size != bytes.size ||
+            previousMaskWidth != width ||
+            previousMaskHeight != height
+        ) {
+            previousMask = bytes.copyOf()
+            previousMaskWidth = width
+            previousMaskHeight = height
+            return bytes
+        }
+
+        val result = ByteArray(bytes.size)
+        for (index in bytes.indices) {
+            val current = bytes[index].toInt() and 0xFF
+            val old = previous[index].toInt() and 0xFF
+            val delta = abs(current - old)
+            val response = when {
+                delta > 112 -> 0.92f
+                delta > 40 -> 0.72f
+                else -> 0.42f
+            }
+            result[index] = (old + (current - old) * response)
+                .toInt()
+                .coerceIn(0, 255)
+                .toByte()
+        }
+        previousMask = result
+        return result
     }
 
     private fun rotateMaskToSensor(
@@ -835,6 +959,8 @@ private class PortraitSegmentationAnalyzer(
         if (closed.compareAndSet(false, true)) {
             segmenter.close()
             objectDetector.close()
+            previousMask = null
+            smoothedTrackingBox = null
         }
     }
 
@@ -845,7 +971,7 @@ private class PortraitSegmentationAnalyzer(
     )
 
     companion object {
-        private const val OBJECT_DETECTION_INTERVAL = 3
+        private const val OBJECT_DETECTION_INTERVAL = 2
     }
 }
 
