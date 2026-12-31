@@ -12,7 +12,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,7 +69,10 @@ class MainActivity : ComponentActivity() {
 private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     var processedFrames by remember { mutableIntStateOf(0) }
-    var blurEnabled by remember { mutableStateOf(true) }
+
+    // Start with CameraX's direct preview. Segmentation is opt-in so the clear
+    // camera view does not pay the cost of ML inference or Bitmap conversion.
+    var blurEnabled by remember { mutableStateOf(false) }
     var hasCameraPermission by remember {
         mutableStateOf(
             context.checkSelfPermission(Manifest.permission.CAMERA) ==
@@ -78,7 +83,18 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasCameraPermission = granted }
 
-    val blurSurface = remember { PortraitBlurSurface(context) }
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+
+    // Create the GL surface only while blur mode is active. Switching back to
+    // clear preview tears down the analysis pipeline and releases this surface.
+    val blurSurface = remember(context, blurEnabled) {
+        if (blurEnabled) PortraitBlurSurface(context) else null
+    }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF090B10)) {
         Column(
@@ -88,7 +104,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Blur Video", style = MaterialTheme.typography.headlineMedium, color = Color.White)
                 Text(
-                    "LIVE PORTRAIT · SINGLE-FRAME COMPOSITOR",
+                    "LIVE CAMERA · OPTIONAL PORTRAIT BLUR",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color(0xFF9BA8BC)
                 )
@@ -100,10 +116,18 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     .background(Color(0xFF171C26))
             ) {
                 if (hasCameraPermission) {
-                    AndroidView(
-                        factory = { blurSurface },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (blurEnabled) {
+                        val activeBlurSurface = checkNotNull(blurSurface)
+                        AndroidView(
+                            factory = { activeBlurSurface },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        AndroidView(
+                            factory = { previewView },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 } else {
                     Column(
                         modifier = Modifier.align(Alignment.Center).padding(24.dp),
@@ -135,7 +159,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF56D69A)))
                     Spacer(Modifier.size(8.dp))
                     Text(
-                        "Segmentation: ${if (processedFrames > 0) "running" else "starting"}",
+                        if (blurEnabled) "Segmentation: active" else "Segmentation: off · native preview",
                         color = Color.White
                     )
                 }
@@ -144,15 +168,15 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
                 )
-                Button(onClick = {
-                    blurEnabled = !blurEnabled
-                    blurSurface.setBlurEnabled(blurEnabled)
-                }) {
+                Button(onClick = { blurEnabled = !blurEnabled }) {
                     Text(if (blurEnabled) "Turn background blur off" else "Turn background blur on")
                 }
                 Text(
-                    "The camera image and segmentation mask are now composited from the same frame " +
-                        "in one OpenGL pass. Preview only; recording is not implemented.",
+                    if (blurEnabled) {
+                        "Blur mode runs ML Kit and the OpenGL compositor. Preview only; recording is not implemented."
+                    } else {
+                        "Clear mode uses CameraX Preview directly. ML Kit, Bitmap conversion, and the compositor are stopped."
+                    },
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -160,37 +184,58 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    DisposableEffect(lifecycleOwner, blurSurface, hasCameraPermission) {
+    DisposableEffect(lifecycleOwner, hasCameraPermission, blurEnabled, blurSurface) {
         if (!hasCameraPermission) {
-            onDispose { }
+            onDispose { blurSurface?.release() }
         } else {
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
             var cameraProvider: ProcessCameraProvider? = null
-            val analyzer = PersonSegmentationAnalyzer(
-                onFrame = { bitmap, mask, maskWidth, maskHeight ->
-                    blurSurface.submitFrame(bitmap, mask, maskWidth, maskHeight)
-                },
-                onProgress = { processedFrames += 10 }
-            )
+            var analyzer: PersonSegmentationAnalyzer? = null
             var disposed = false
+
             val listener = Runnable {
                 if (disposed) return@Runnable
-                val provider = cameraProviderFuture.get()
-                cameraProvider = provider
-                val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(640, 480))
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                    .build()
-                    .also { it.setAnalyzer(AnalysisExecutor.instance, analyzer) }
-
                 try {
+                    val provider = cameraProviderFuture.get()
+                    cameraProvider = provider
                     provider.unbindAll()
-                    provider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        analysis
-                    )
+
+                    if (blurEnabled) {
+                        val surface = checkNotNull(blurSurface)
+                        val activeAnalyzer = PersonSegmentationAnalyzer(
+                            onFrame = { bitmap, mask, maskWidth, maskHeight ->
+                                surface.submitFrame(bitmap, mask, maskWidth, maskHeight)
+                            },
+                            onProgress = {
+                                context.mainExecutor.execute { processedFrames += 10 }
+                            }
+                        )
+                        analyzer = activeAnalyzer
+
+                        val analysis = ImageAnalysis.Builder()
+                            .setTargetResolution(Size(640, 480))
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                            .build()
+                            .also { it.setAnalyzer(AnalysisExecutor.instance, activeAnalyzer) }
+
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            analysis
+                        )
+                    } else {
+                        // CameraX renders frames directly to PreviewView. No analyzer
+                        // is bound in this mode, so there is no ML or per-frame CPU work.
+                        val preview = Preview.Builder().build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
+                        }
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            preview
+                        )
+                    }
                 } catch (error: Exception) {
                     android.util.Log.e("BlurVideo", "Unable to bind rear camera", error)
                 }
@@ -200,8 +245,8 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
             onDispose {
                 disposed = true
                 cameraProvider?.unbindAll()
-                analyzer.close()
-                blurSurface.release()
+                analyzer?.close()
+                blurSurface?.release()
             }
         }
     }
@@ -218,6 +263,7 @@ private class PersonSegmentationAnalyzer(
     private val segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+            .enableRawSizeMask()
             .build()
     )
     private val processing = AtomicBoolean(false)
