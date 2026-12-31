@@ -20,10 +20,6 @@ class PortraitBlurEffect(
 ) : CameraEffect(
     targets,
     executor,
-    processor
-) {
-    init {
-        // CameraX routes unrecoverable processor failures to this listener.
-        // The SurfaceProcessor logs frame-level GL failures itself.
-    }
-}
+    processor,
+    { error -> Log.e("PortraitBlurEffect", "Camera effect failed", error) }
+)
