@@ -56,6 +56,20 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
     private var maskTexture = 0
     private var surfaceWidth = 1
     private var surfaceHeight = 1
+    private var cameraWidth = 0
+    private var cameraHeight = 0
+    private var maskWidth = 0
+    private var maskHeight = 0
+    private var maskUploadBuffer: ByteBuffer? = null
+    private lateinit var quadBuffer: java.nio.FloatBuffer
+    private var positionLocation = -1
+    private var texCoordLocation = -1
+    private var cameraLocation = -1
+    private var maskLocation = -1
+    private var texelLocation = -1
+    private var imageAspectLocation = -1
+    private var viewAspectLocation = -1
+    private var blurEnabledLocation = -1
     @Volatile private var blurEnabled = true
 
     fun setBlurEnabled(enabled: Boolean) {
@@ -79,6 +93,33 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
         maskTexture = textures[1]
         configureTexture(cameraTexture)
         configureTexture(maskTexture)
+
+        // Resolve shader locations once, not on every camera frame.
+        positionLocation = GLES20.glGetAttribLocation(program, "aPosition")
+        texCoordLocation = GLES20.glGetAttribLocation(program, "aTexCoord")
+        cameraLocation = GLES20.glGetUniformLocation(program, "uCamera")
+        maskLocation = GLES20.glGetUniformLocation(program, "uMask")
+        texelLocation = GLES20.glGetUniformLocation(program, "uTexel")
+        imageAspectLocation = GLES20.glGetUniformLocation(program, "uImageAspect")
+        viewAspectLocation = GLES20.glGetUniformLocation(program, "uViewAspect")
+        blurEnabledLocation = GLES20.glGetUniformLocation(program, "uBlurEnabled")
+
+        val vertices = floatArrayOf(
+            -1f, -1f, 0f, 1f,
+             1f, -1f, 1f, 1f,
+            -1f,  1f, 0f, 0f,
+             1f,  1f, 1f, 0f
+        )
+        quadBuffer = ByteBuffer.allocateDirect(vertices.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply { put(vertices); position(0) }
+
+        // A recreated EGL context has no valid texture storage.
+        cameraWidth = 0
+        cameraHeight = 0
+        maskWidth = 0
+        maskHeight = 0
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -93,64 +134,74 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
         try {
             GLES20.glUseProgram(program)
 
+            // Allocate texture storage only when dimensions change. For normal
+            // frames update the existing texture instead of redefining it.
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cameraTexture)
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame.bitmap, 0)
+            if (frame.bitmap.width != cameraWidth || frame.bitmap.height != cameraHeight) {
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame.bitmap, 0)
+                cameraWidth = frame.bitmap.width
+                cameraHeight = frame.bitmap.height
+            } else {
+                GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, frame.bitmap)
+            }
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
-            val maskBuffer = ByteBuffer.allocateDirect(frame.mask.size)
-                .order(ByteOrder.nativeOrder())
-                .put(frame.mask)
-            maskBuffer.position(0)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-                frame.maskWidth, frame.maskHeight, 0,
-                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, maskBuffer
-            )
+            var uploadBuffer = maskUploadBuffer
+            if (uploadBuffer == null || uploadBuffer.capacity() != frame.mask.size) {
+                uploadBuffer = ByteBuffer.allocateDirect(frame.mask.size)
+                    .order(ByteOrder.nativeOrder())
+                maskUploadBuffer = uploadBuffer
+            }
+            uploadBuffer.clear()
+            uploadBuffer.put(frame.mask)
+            uploadBuffer.position(0)
 
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uCamera"), 0)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uMask"), 1)
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            if (frame.maskWidth != maskWidth || frame.maskHeight != maskHeight) {
+                GLES20.glTexImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+                    frame.maskWidth, frame.maskHeight, 0,
+                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, uploadBuffer
+                )
+                maskWidth = frame.maskWidth
+                maskHeight = frame.maskHeight
+            } else {
+                GLES20.glTexSubImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                    frame.maskWidth, frame.maskHeight,
+                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, uploadBuffer
+                )
+            }
+
+            GLES20.glUniform1i(cameraLocation, 0)
+            GLES20.glUniform1i(maskLocation, 1)
             GLES20.glUniform2f(
-                GLES20.glGetUniformLocation(program, "uTexel"),
+                texelLocation,
                 1f / frame.bitmap.width,
                 1f / frame.bitmap.height
             )
             GLES20.glUniform1f(
-                GLES20.glGetUniformLocation(program, "uImageAspect"),
+                imageAspectLocation,
                 frame.bitmap.width.toFloat() / frame.bitmap.height
             )
             GLES20.glUniform1f(
-                GLES20.glGetUniformLocation(program, "uViewAspect"),
+                viewAspectLocation,
                 surfaceWidth.toFloat() / surfaceHeight
             )
-            GLES20.glUniform1f(
-                GLES20.glGetUniformLocation(program, "uBlurEnabled"),
-                if (blurEnabled) 1f else 0f
-            )
+            GLES20.glUniform1f(blurEnabledLocation, if (blurEnabled) 1f else 0f)
 
-            val vertices = floatArrayOf(
-                -1f, -1f, 0f, 1f,
-                 1f, -1f, 1f, 1f,
-                -1f,  1f, 0f, 0f,
-                 1f,  1f, 1f, 0f
-            )
-            val data = ByteBuffer.allocateDirect(vertices.size * 4)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer()
-            data.put(vertices).position(0)
-
-            val position = GLES20.glGetAttribLocation(program, "aPosition")
-            val texCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
-            data.position(0)
-            GLES20.glEnableVertexAttribArray(position)
-            GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 16, data)
-            data.position(2)
-            GLES20.glEnableVertexAttribArray(texCoord)
-            GLES20.glVertexAttribPointer(texCoord, 2, GLES20.GL_FLOAT, false, 16, data)
+            quadBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(positionLocation)
+            GLES20.glVertexAttribPointer(positionLocation, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
+            quadBuffer.position(2)
+            GLES20.glEnableVertexAttribArray(texCoordLocation)
+            GLES20.glVertexAttribPointer(texCoordLocation, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            GLES20.glDisableVertexAttribArray(position)
-            GLES20.glDisableVertexAttribArray(texCoord)
+            GLES20.glDisableVertexAttribArray(positionLocation)
+            GLES20.glDisableVertexAttribArray(texCoordLocation)
         } finally {
             frame.bitmap.recycle()
         }
