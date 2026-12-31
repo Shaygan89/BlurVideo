@@ -6,13 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.util.Log
-import com.google.android.gms.tasks.Tasks
-import com.google.android.gms.tflite.client.TfLiteInitializationOptions
-import com.google.android.gms.tflite.gpu.support.TfLiteGpu
-import com.google.android.gms.tflite.java.TfLite
-import org.tensorflow.lite.InterpreterApi
-import org.tensorflow.lite.InterpreterApi.Options.TfLiteRuntime
-import org.tensorflow.lite.gpu.GpuDelegateFactory
+import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.gpu.GpuDelegate
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -54,7 +49,8 @@ class MiDaSDepthEstimator(
     private var previousDepthHeight = 0
 
     private data class RuntimeState(
-        val interpreter: InterpreterApi,
+        val interpreter: Interpreter,
+        val gpuDelegate: GpuDelegate?,
         val inputBuffer: ByteBuffer,
         val outputBuffer: ByteBuffer,
         val outputElements: Int,
@@ -159,38 +155,33 @@ class MiDaSDepthEstimator(
 
     private fun initialize(file: File) {
         if (closed.get()) return
-        var interpreter: InterpreterApi? = null
+
+        var interpreter: Interpreter? = null
+        var gpuDelegate: GpuDelegate? = null
+
         try {
-            val gpuAvailable = runCatching {
-                Tasks.await(TfLiteGpu.isGpuDelegateAvailable(appContext))
-            }.getOrDefault(false)
-
-            val initializationOptions = TfLiteInitializationOptions.builder()
-                .setEnableGpuDelegateSupport(gpuAvailable)
-                .build()
-            try {
-                Tasks.await(TfLite.initialize(appContext, initializationOptions))
-            } catch (gpuInitializationError: Exception) {
-                if (!gpuAvailable) throw gpuInitializationError
-                Log.w(TAG, "GPU runtime initialization failed; retrying default runtime", gpuInitializationError)
-                Tasks.await(TfLite.initialize(appContext))
-            }
-
             val modelBuffer = FileInputStream(file).channel.use { channel ->
                 channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size())
             }
 
             var accelerator = "CPU"
-            if (gpuAvailable) {
-                try {
-                    interpreter = createInterpreter(modelBuffer, useGpu = true)
-                    accelerator = "GPU"
-                } catch (gpuError: Exception) {
-                    Log.w(TAG, "MiDaS GPU delegate failed; falling back to CPU", gpuError)
-                }
+
+            // Try GPU first. If delegate creation or graph preparation fails,
+            // release it and create a CPU interpreter instead.
+            try {
+                gpuDelegate = GpuDelegate()
+                interpreter = createInterpreter(modelBuffer, gpuDelegate)
+                accelerator = "GPU"
+            } catch (gpuError: Exception) {
+                Log.w(TAG, "MiDaS GPU delegate unavailable; falling back to CPU", gpuError)
+                runCatching { interpreter?.close() }
+                interpreter = null
+                runCatching { gpuDelegate?.close() }
+                gpuDelegate = null
             }
+
             if (interpreter == null) {
-                interpreter = createInterpreter(modelBuffer, useGpu = false)
+                interpreter = createInterpreter(modelBuffer, null)
             }
 
             val activeInterpreter = interpreter
@@ -206,6 +197,7 @@ class MiDaSDepthEstimator(
 
             val state = RuntimeState(
                 interpreter = activeInterpreter,
+                gpuDelegate = gpuDelegate,
                 inputBuffer = ByteBuffer.allocateDirect(inputElements * Float.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder()),
                 outputBuffer = ByteBuffer.allocateDirect(outputElements * Float.SIZE_BYTES)
@@ -215,13 +207,16 @@ class MiDaSDepthEstimator(
             )
             if (closed.get()) {
                 activeInterpreter.close()
+                runCatching { gpuDelegate?.close() }
                 return
             }
+
             runtime.set(state)
             onStatus("MiDaS active · $accelerator · relative depth")
-            Log.i(TAG, "MiDaS Interpreter API initialized on $accelerator")
+            Log.i(TAG, "MiDaS standalone TFLite initialized on $accelerator")
         } catch (error: Exception) {
             runCatching { interpreter?.close() }
+            runCatching { gpuDelegate?.close() }
             Log.e(TAG, "MiDaS initialization failed; using segmentation-only blur", error)
             if (!closed.get()) {
                 onDepth(null, 0, 0)
@@ -230,13 +225,14 @@ class MiDaSDepthEstimator(
         }
     }
 
-    private fun createInterpreter(modelBuffer: ByteBuffer, useGpu: Boolean): InterpreterApi {
+    private fun createInterpreter(
+        modelBuffer: ByteBuffer,
+        gpuDelegate: GpuDelegate?
+    ): Interpreter {
         modelBuffer.rewind()
-        val options = InterpreterApi.Options()
-            .setRuntime(TfLiteRuntime.FROM_SYSTEM_ONLY)
-            .setNumThreads(4)
-        if (useGpu) options.addDelegateFactory(GpuDelegateFactory())
-        return InterpreterApi.create(modelBuffer, options)
+        val options = Interpreter.Options().setNumThreads(4)
+        if (gpuDelegate != null) options.addDelegate(gpuDelegate)
+        return Interpreter(modelBuffer, options)
     }
 
     private fun prepareFrame(
@@ -497,8 +493,9 @@ class MiDaSDepthEstimator(
     }
 
     private fun disableRuntime() {
-        runtime.getAndSet(null)?.interpreter?.let { interpreter ->
-            runCatching { interpreter.close() }
+        runtime.getAndSet(null)?.let { active ->
+            runCatching { active.interpreter.close() }
+            runCatching { active.gpuDelegate?.close() }
         }
     }
 
