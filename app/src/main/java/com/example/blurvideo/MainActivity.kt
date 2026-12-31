@@ -136,6 +136,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val objectDetectorExecutor = remember { Executors.newSingleThreadExecutor() }
     val recordingReference = remember { AtomicReference<Recording?>(null) }
 
     fun beginRecording(withAudio: Boolean) {
@@ -228,8 +229,11 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         recordingRequested = true
     }
 
-    DisposableEffect(analysisExecutor) {
-        onDispose { analysisExecutor.shutdown() }
+    DisposableEffect(analysisExecutor, objectDetectorExecutor) {
+        onDispose {
+            analysisExecutor.shutdown()
+            objectDetectorExecutor.shutdown()
+        }
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF090B10)) {
@@ -588,6 +592,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                                 val activeAnalyzer = PortraitSegmentationAnalyzer(
                                     context = context.applicationContext,
                                     callbackExecutor = analysisExecutor,
+                                    objectDetectorExecutor = objectDetectorExecutor,
                                     mainExecutor = context.mainExecutor,
                                     previewView = previewView,
                                     onEngineStatus = { status ->
@@ -684,6 +689,7 @@ private data class TrackedObjectBox(
 private class PortraitSegmentationAnalyzer(
     context: android.content.Context,
     private val callbackExecutor: ExecutorService,
+    private val objectDetectorExecutor: ExecutorService,
     private val mainExecutor: Executor,
     private val previewView: PreviewView,
     private val onEngineStatus: (String) -> Unit,
@@ -716,6 +722,13 @@ private class PortraitSegmentationAnalyzer(
             mainExecutor.execute { onEngineStatus(message) }
         }
     )
+    private val mediaPipeObjectDetector = MediaPipeObjectDetector(
+        context = context,
+        inferenceExecutor = objectDetectorExecutor,
+        onStatus = { status ->
+            mainExecutor.execute { if (!closed.get()) onTracking(status, null) }
+        }
+    )
     private val objectDetector = ObjectDetection.getClient(
         ObjectDetectorOptions.Builder()
             .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
@@ -726,7 +739,7 @@ private class PortraitSegmentationAnalyzer(
     private val closed = AtomicBoolean(false)
     private var completedFrames = 0
     private var analyzedFrames = 0
-    private var hasTrackedObject = false
+    @Volatile private var hasTrackedObject = false
     private var previousMask: ByteArray? = null
     private var previousMaskWidth = 0
     private var previousMaskHeight = 0
@@ -847,69 +860,52 @@ private class PortraitSegmentationAnalyzer(
         }
 
         if (runObjectDetection) {
-            try {
-                objectDetector.process(input)
-                    .addOnSuccessListener(callbackExecutor) { objects ->
-                        if (closed.get()) return@addOnSuccessListener
-                        val prominent = objects.firstOrNull()
-                        if (prominent == null) {
-                            hasTrackedObject = false
-                            mainExecutor.execute {
-                                if (closed.get()) return@execute
-                                if (smoothedTrackingBox != null && missedObjectFrames < 2) {
-                                    missedObjectFrames++
-                                    onTracking("Reacquiring object…", smoothedTrackingBox)
-                                } else {
-                                    missedObjectFrames = 0
-                                    smoothedTrackingBox = null
-                                    lastTrackingId = null
-                                    onTracking("No object detected", null)
-                                }
+            val acceptedByMediaPipe = mediaPipeObjectDetector.submit(
+                sourceBitmap = bitmap,
+                rotationDegrees = rotation
+            ) { detections ->
+                hasTrackedObject = detections.isNotEmpty()
+                val ranked = detections.sortedByDescending { it.score }
+                val status = if (ranked.isEmpty()) {
+                    "No object detected"
+                } else {
+                    "Objects: " + ranked.take(3).joinToString(" · ") {
+                        "${it.label} ${(it.score * 100f).toInt()}%"
+                    }
+                }
+                mainExecutor.execute {
+                    try {
+                        if (closed.get()) return@execute
+                        if (ranked.isEmpty()) {
+                            if (smoothedTrackingBox != null && missedObjectFrames < 2) {
+                                missedObjectFrames++
+                                onTracking("Reacquiring object…", smoothedTrackingBox)
+                            } else {
+                                missedObjectFrames = 0
+                                smoothedTrackingBox = null
+                                lastTrackingId = null
+                                onTracking(status, null)
                             }
                         } else {
-                            hasTrackedObject = true
-                            val trackingId = prominent.trackingId
-                            val label = prominent.labels
-                                .maxByOrNull { it.confidence }
-                                ?.text
-                            val status = buildString {
-                                append(trackingId?.let { "Tracking object #$it" } ?: "Object detected")
-                                if (!label.isNullOrBlank()) append(" · ").append(label)
-                            }
-                            // PreviewView.outputTransform is a main-thread-only
-                            // API. Map and lightly smooth the box on main.
-                            val detectedBounds = RectF(prominent.boundingBox)
-                            mainExecutor.execute {
-                                if (closed.get()) return@execute
-                                val targetTransform = previewView.outputTransform
-                                val rawBox = if (
-                                    analysisOutputTransform != null && targetTransform != null
-                                ) {
-                                    runCatching {
-                                        val rect = RectF(detectedBounds)
-                                        CoordinateTransform(
-                                            analysisOutputTransform,
-                                            targetTransform
-                                        ).mapRect(rect)
-                                        TrackedObjectBox(
-                                            rect.left,
-                                            rect.top,
-                                            rect.right,
-                                            rect.bottom
-                                        )
-                                    }.getOrNull()
-                                } else {
-                                    null
-                                }
-                                val box = rawBox?.let { current ->
-                                    val previous = if (lastTrackingId == trackingId) {
+                            val prominent = ranked.first()
+                            val targetTransform = previewView.outputTransform
+                            val box = if (
+                                analysisOutputTransform != null && targetTransform != null
+                            ) {
+                                runCatching {
+                                    val rect = RectF(prominent.bounds)
+                                    CoordinateTransform(
+                                        analysisOutputTransform,
+                                        targetTransform
+                                    ).mapRect(rect)
+                                    val current = TrackedObjectBox(
+                                        rect.left, rect.top, rect.right, rect.bottom
+                                    )
+                                    val identity = prominent.label.hashCode()
+                                    val previous = if (lastTrackingId == identity) {
                                         smoothedTrackingBox
-                                    } else {
-                                        null
-                                    }
-                                    val result = if (previous == null) {
-                                        current
-                                    } else {
+                                    } else null
+                                    val smoothed = if (previous == null) current else {
                                         TrackedObjectBox(
                                             previous.left * 0.35f + current.left * 0.65f,
                                             previous.top * 0.35f + current.top * 0.65f,
@@ -917,34 +913,102 @@ private class PortraitSegmentationAnalyzer(
                                             previous.bottom * 0.35f + current.bottom * 0.65f
                                         )
                                     }
-                                    smoothedTrackingBox = result
-                                    result
-                                }
-                                lastTrackingId = trackingId
-                                missedObjectFrames = 0
-                                if (box == null) smoothedTrackingBox = null
-                                onTracking(status, box)
-                            }
+                                    lastTrackingId = identity
+                                    smoothedTrackingBox = smoothed
+                                    smoothed
+                                }.getOrNull()
+                            } else null
+                            missedObjectFrames = 0
+                            if (box == null) smoothedTrackingBox = null
+                            onTracking(status, box)
                         }
+                    } finally {
+                        finishTask()
                     }
-                    .addOnFailureListener(callbackExecutor) { error ->
-                        android.util.Log.w("BlurVideo", "Object tracking failed", error)
-                        hasTrackedObject = false
-                        mainExecutor.execute {
-                            if (!closed.get()) {
-                                smoothedTrackingBox = null
-                                lastTrackingId = null
-                                onTracking("Unavailable", null)
-                            }
-                        }
-                    }
-                    .addOnCompleteListener(callbackExecutor) { finishTask() }
-            } catch (error: Exception) {
-                android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
-                mainExecutor.execute {
-                    if (!closed.get()) onTracking("Unavailable", null)
                 }
-                finishTask()
+            }
+
+            if (!acceptedByMediaPipe) {
+                // Model still loading or busy: use the old detector for this frame.
+                try {
+                    objectDetector.process(input)
+                        .addOnSuccessListener(callbackExecutor) { objects ->
+                            if (closed.get()) return@addOnSuccessListener
+                            val prominent = objects.firstOrNull()
+                            if (prominent == null) {
+                                hasTrackedObject = false
+                                mainExecutor.execute {
+                                    try {
+                                        if (!closed.get()) {
+                                            smoothedTrackingBox = null
+                                            lastTrackingId = null
+                                            onTracking("No object detected · ML Kit fallback", null)
+                                        }
+                                    } finally { finishTask() }
+                                }
+                            } else {
+                                hasTrackedObject = true
+                                val detectedBounds = RectF(prominent.boundingBox)
+                                val label = prominent.labels.maxByOrNull { it.confidence }?.text
+                                    ?: "Object"
+                                mainExecutor.execute {
+                                    try {
+                                        if (closed.get()) return@execute
+                                        val targetTransform = previewView.outputTransform
+                                        val box = if (
+                                            analysisOutputTransform != null && targetTransform != null
+                                        ) {
+                                            runCatching {
+                                                val rect = RectF(detectedBounds)
+                                                CoordinateTransform(
+                                                    analysisOutputTransform,
+                                                    targetTransform
+                                                ).mapRect(rect)
+                                                TrackedObjectBox(
+                                                    rect.left, rect.top, rect.right, rect.bottom
+                                                )
+                                            }.getOrNull()
+                                        } else null
+                                        if (box == null) {
+                                            smoothedTrackingBox = null
+                                            lastTrackingId = null
+                                        } else {
+                                            val identity = label.hashCode()
+                                            val previous = if (lastTrackingId == identity) {
+                                                smoothedTrackingBox
+                                            } else null
+                                            smoothedTrackingBox = if (previous == null) box else {
+                                                TrackedObjectBox(
+                                                    previous.left * 0.35f + box.left * 0.65f,
+                                                    previous.top * 0.35f + box.top * 0.65f,
+                                                    previous.right * 0.35f + box.right * 0.65f,
+                                                    previous.bottom * 0.35f + box.bottom * 0.65f
+                                                )
+                                            }
+                                            lastTrackingId = identity
+                                        }
+                                        onTracking("ML Kit fallback · $label", smoothedTrackingBox)
+                                    } finally { finishTask() }
+                                }
+                            }
+                        }
+                        .addOnFailureListener(callbackExecutor) { error ->
+                            android.util.Log.w("BlurVideo", "ML Kit object fallback failed", error)
+                            hasTrackedObject = false
+                            mainExecutor.execute {
+                                try {
+                                    if (!closed.get()) onTracking("Object detector unavailable", null)
+                                } finally { finishTask() }
+                            }
+                        }
+                } catch (error: Exception) {
+                    android.util.Log.w("BlurVideo", "Unable to start ML Kit fallback", error)
+                    mainExecutor.execute {
+                        try {
+                            if (!closed.get()) onTracking("Object detector unavailable", null)
+                        } finally { finishTask() }
+                    }
+                }
             }
         }
     }
@@ -1063,6 +1127,7 @@ private class PortraitSegmentationAnalyzer(
     fun close() {
         if (closed.compareAndSet(false, true)) {
             depthEstimator.close()
+            mediaPipeObjectDetector.close()
             advancedSegmenter.close()
             segmenter.close()
             objectDetector.close()
