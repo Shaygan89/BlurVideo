@@ -124,6 +124,10 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
                 GLES20.glGetUniformLocation(program, "uViewAspect"),
                 surfaceWidth.toFloat() / surfaceHeight
             )
+            GLES20.glUniform1f(
+                GLES20.glGetUniformLocation(program, "uBlurEnabled"),
+                if (blurEnabled) 1f else 0f
+            )
 
             val vertices = floatArrayOf(
                 -1f, -1f, 0f, 1f,
@@ -207,6 +211,7 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
             uniform vec2 uTexel;
             uniform float uImageAspect;
             uniform float uViewAspect;
+            uniform float uBlurEnabled;
 
             void main() {
                 vec2 uv = vTexCoord;
@@ -232,7 +237,8 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
 
                 float confidence = texture2D(uMask, uv).r;
                 float foreground = smoothstep(0.30, 0.70, confidence);
-                gl_FragColor = vec4(mix(blur, sharp.rgb, foreground), 1.0);
+                vec3 background = mix(sharp.rgb, blur, uBlurEnabled);
+                gl_FragColor = vec4(mix(background, sharp.rgb, foreground), 1.0);
             }
         """
     }
