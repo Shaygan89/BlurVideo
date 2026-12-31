@@ -2,7 +2,6 @@ package com.example.blurvideo
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.graphics.RectF
 import android.os.SystemClock
 import android.util.Log
@@ -10,6 +9,7 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
@@ -82,32 +82,33 @@ class MediaPipeObjectDetector(
             onResults(null)
             return true
         }
-        val upright = try {
-            makeUprightCopy(sourceBitmap, rotationDegrees)
+        val inputBitmap = try {
+            sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw IllegalStateException("Could not copy EfficientDet input")
         } catch (error: Exception) {
             busy.set(false)
-            Log.w(TAG, "Could not prepare EfficientDet input", error)
+            Log.w(TAG, "Could not copy EfficientDet input", error)
             return false
         }
 
         return try {
             inferenceExecutor.execute {
                 if (closed.get() || detector.get() == null) {
-                    if (!upright.isRecycled) upright.recycle()
+                    if (!inputBitmap.isRecycled) inputBitmap.recycle()
                     busy.set(false)
                     onResults(emptyList())
                     return@execute
                 }
                 val mpImage = try {
-                    BitmapImageBuilder(upright).build()
+                    BitmapImageBuilder(inputBitmap).build()
                 } catch (error: Exception) {
                     Log.w(TAG, "Could not create EfficientDet MPImage", error)
-                    if (!upright.isRecycled) upright.recycle()
+                    if (!inputBitmap.isRecycled) inputBitmap.recycle()
                     busy.set(false)
                     onResults(emptyList())
                     return@execute
                 }
-                val frame = PendingFrame(upright, mpImage, onResults)
+                val frame = PendingFrame(inputBitmap, mpImage, onResults)
                 if (!pending.compareAndSet(null, frame)) {
                     release(frame)
                     busy.set(false)
@@ -118,7 +119,10 @@ class MediaPipeObjectDetector(
                     maxOf(SystemClock.uptimeMillis(), old + 1L)
                 }
                 try {
-                    detector.get()?.detectAsync(mpImage, timestamp)
+                    val processingOptions = ImageProcessingOptions.builder()
+                        .setRotationDegrees(rotationDegrees)
+                        .build()
+                    detector.get()?.detectAsync(mpImage, processingOptions, timestamp)
                         ?: throw IllegalStateException("Object detector is no longer available")
                 } catch (error: Exception) {
                     Log.w(TAG, "EfficientDet rejected a frame", error)
@@ -132,7 +136,7 @@ class MediaPipeObjectDetector(
             }
             true
         } catch (error: Exception) {
-            if (!upright.isRecycled) upright.recycle()
+            if (!inputBitmap.isRecycled) inputBitmap.recycle()
             busy.set(false)
             Log.w(TAG, "EfficientDet executor rejected a frame", error)
             false
@@ -210,16 +214,6 @@ class MediaPipeObjectDetector(
     private fun release(frame: PendingFrame) {
         runCatching { frame.image.close() }
         if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
-    }
-
-    private fun makeUprightCopy(source: Bitmap, degrees: Int): Bitmap {
-        val rotation = ((degrees % 360) + 360) % 360
-        if (rotation == 0) {
-            return source.copy(Bitmap.Config.ARGB_8888, false)
-                ?: throw IllegalStateException("Bitmap copy failed")
-        }
-        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
     private fun ensureModelFile(): File {

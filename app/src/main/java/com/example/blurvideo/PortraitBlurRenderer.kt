@@ -736,7 +736,7 @@ class PortraitBlurProcessor : SurfaceProcessor {
     companion object {
         private const val TAG = "PortraitBlurProcessor"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
-        private const val BLUR_RADIUS = 3.6f
+        private const val BLUR_RADIUS = 6.0f
 
         private const val BLUR_EXTERNAL_VERTEX = """
             attribute vec2 aPosition;
