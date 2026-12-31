@@ -45,7 +45,7 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
     implementation(libs.mlkit.selfie.segmentation)
-    implementation(libs.mlkit.object.detection)
+    implementation(libs.mlkit.vision.objects)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)
