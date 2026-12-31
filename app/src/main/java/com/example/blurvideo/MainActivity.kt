@@ -1,20 +1,35 @@
 package com.example.blurvideo
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Matrix
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.util.Size
+import android.view.MotionEvent
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,10 +56,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.example.blurvideo.ui.theme.BlurVideoTheme
 import com.google.mlkit.vision.common.InputImage
@@ -53,9 +71,14 @@ import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,121 +94,326 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
-    var processedFrames by remember { mutableIntStateOf(0) }
-    var trackingStatus by remember { mutableStateOf("Off") }
-
-    // Start with CameraX's direct preview. Segmentation and object tracking
-    // are opt-in so the clear camera view has no ML or Bitmap work.
     var blurEnabled by remember { mutableStateOf(false) }
     var hasCameraPermission by remember {
         mutableStateOf(
-            context.checkSelfPermission(Manifest.permission.CAMERA) ==
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasCameraPermission = granted }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var activeRecording by remember { mutableStateOf(false) }
+    var recordingStatus by remember { mutableStateOf("Ready to record") }
+    var trackingStatus by remember { mutableStateOf("Off") }
+    var cameraStatus by remember { mutableStateOf("Starting camera…") }
+    var focusStatus by remember { mutableStateOf("Tap the preview to focus") }
+    var focusMarker by remember { mutableStateOf<Offset?>(null) }
+    var processedFrames by remember { mutableIntStateOf(0) }
+    var recordingDuration by remember { mutableStateOf("00:00") }
 
+    // Compatible mode lets Compose draw the focus indicator above PreviewView.
     val previewView = remember(context) {
         PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
 
-    val blurSurface = remember(context, blurEnabled) {
-        if (blurEnabled) PortraitBlurSurface(context) else null
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val recordingReference = remember { AtomicReference<Recording?>(null) }
+
+    fun beginRecording(withAudio: Boolean) {
+        val capture = videoCapture
+        if (capture == null || recordingReference.get() != null) {
+            recordingStatus = "Camera is not ready to record"
+            return
+        }
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "BlurVideo_$stamp.mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/BlurVideo")
+            }
+        }
+        val output = MediaStoreOutputOptions.Builder(
+            context.contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(values).build()
+
+        try {
+            var pending = capture.output.prepareRecording(context, output)
+            if (withAudio) pending = pending.withAudioEnabled()
+
+            val recording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        activeRecording = true
+                        recordingStatus = if (blurEnabled) {
+                            "Recording blurred video"
+                        } else {
+                            "Recording video"
+                        }
+                    }
+                    is VideoRecordEvent.Status -> {
+                        val seconds = event.recordingStats.recordedDurationNanos / 1_000_000_000L
+                        recordingDuration = "%02d:%02d".format(seconds / 60, seconds % 60)
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        activeRecording = false
+                        recordingReference.set(null)
+                        recordingStatus = if (!event.hasError()) {
+                            "Saved to Movies/BlurVideo"
+                        } else {
+                            "Recording failed (${event.error})"
+                        }
+                    }
+                }
+            }
+            recordingReference.set(recording)
+            recordingStatus = "Preparing recording…"
+        } catch (error: Exception) {
+            recordingStatus = "Could not start recording: ${error.message ?: "unknown error"}"
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        cameraStatus = if (granted) "Starting camera…" else "Camera permission denied"
+    }
+
+    // Microphone is optional; denying it still permits silent video recording.
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) recordingStatus = "Microphone unavailable; recording without audio"
+        beginRecording(withAudio = granted)
+    }
+
+    DisposableEffect(analysisExecutor) {
+        onDispose { analysisExecutor.shutdown() }
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF090B10)) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            modifier = Modifier.fillMaxSize().padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Blur Video", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
-                    "LIVE CAMERA · TRACKED SUBJECT BLUR",
-                    style = MaterialTheme.typography.labelMedium,
+                    "Blur Video",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = Color.White
+                )
+                Text(
+                    "LIVE CAMERA · TAP TO FOCUS · VIDEO RECORDING",
+                    style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFF9BA8BC)
                 )
             }
 
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth()
-                    .clip(RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(26.dp))
                     .background(Color(0xFF171C26))
             ) {
                 if (hasCameraPermission) {
-                    if (blurEnabled) {
-                        val activeBlurSurface = checkNotNull(blurSurface)
-                        AndroidView(
-                            factory = { activeBlurSurface },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        AndroidView(
-                            factory = { previewView },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                    AndroidView(
+                        factory = { previewView },
+                        modifier = Modifier.fillMaxSize(),
+                        update = { view ->
+                            view.setOnTouchListener { _, event ->
+                                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                                    val activeCamera = camera
+                                    if (activeCamera != null) {
+                                        val point = view.meteringPointFactory.createPoint(
+                                            event.x,
+                                            event.y
+                                        )
+                                        val action = FocusMeteringAction.Builder(
+                                            point,
+                                            FocusMeteringAction.FLAG_AF or
+                                                FocusMeteringAction.FLAG_AE
+                                        ).disableAutoCancel().build()
+
+                                        focusMarker = Offset(event.x, event.y)
+                                        focusStatus = "Focusing…"
+                                        val future = activeCamera.cameraControl
+                                            .startFocusAndMetering(action)
+                                        future.addListener({
+                                            focusStatus = try {
+                                                if (future.get().isFocusSuccessful) {
+                                                    "Focus locked at tapped point"
+                                                } else {
+                                                    "Focus requested; tap another point to retry"
+                                                }
+                                            } catch (_: Exception) {
+                                                "Focus request failed; tap to retry"
+                                            }
+                                        }, ContextCompat.getMainExecutor(context))
+                                    } else {
+                                        focusStatus = "Camera is not ready"
+                                    }
+                                }
+                                true
+                            }
+                        }
+                    )
+
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        focusMarker?.let { point ->
+                            drawCircle(
+                                color = Color.White,
+                                radius = 29.dp.toPx(),
+                                center = point,
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+                            drawCircle(
+                                color = Color(0xFF56D69A),
+                                radius = 4.dp.toPx(),
+                                center = point
+                            )
+                        }
                     }
+
+                    Text(
+                        "TAP TO FOCUS",
+                        modifier = Modifier.align(Alignment.BottomStart).padding(14.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xAA090B10))
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Text(
+                        if (blurEnabled) "BLUR ON" else "BLUR OFF",
+                        modifier = Modifier.align(Alignment.TopEnd).padding(14.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xAA090B10))
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                        color = if (blurEnabled) Color(0xFF75E5B2) else Color.White,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 } else {
                     Column(
                         modifier = Modifier.align(Alignment.Center).padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text("Camera access is needed for the live preview.", color = Color.White)
-                        Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
+                        Text("Camera access is required for the preview.", color = Color.White)
+                        Button(onClick = {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }) {
                             Text("Allow camera")
                         }
                     }
                 }
-                Text(
-                    "REAR CAMERA · 1×",
-                    modifier = Modifier.align(Alignment.TopStart).padding(14.dp)
-                        .clip(RoundedCornerShape(50)).background(Color(0xAA090B10))
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium
-                )
             }
 
             Column(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xFF171C26)).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xFF171C26))
+                    .padding(15.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF56D69A)))
+                    Box(
+                        Modifier.size(8.dp).clip(CircleShape)
+                            .background(if (blurEnabled) Color(0xFF56D69A) else Color(0xFF8490A3))
+                    )
                     Spacer(Modifier.size(8.dp))
                     Text(
-                        if (blurEnabled) "Segmentation: active" else "Segmentation: off · native preview",
-                        color = Color.White
+                        if (blurEnabled) "Segmentation: active" else "Segmentation: off · direct preview",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodyMedium
                     )
                 }
+                Text(
+                    "Camera: $cameraStatus",
+                    color = Color(0xFF9BA8BC),
+                    style = MaterialTheme.typography.bodySmall
+                )
                 Text(
                     "Object tracking: $trackingStatus",
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Processed frames: $processedFrames",
+                    "Focus: $focusStatus",
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
                 )
-                Button(onClick = {
-                    blurEnabled = !blurEnabled
-                    trackingStatus = if (blurEnabled) "Off" else "Searching..."
-                }) {
-                    Text(if (blurEnabled) "Turn background blur off" else "Turn background blur on")
+                Text(
+                    "Processed masks: $processedFrames",
+                    color = Color(0xFF9BA8BC),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !activeRecording,
+                        onClick = {
+                            blurEnabled = !blurEnabled
+                            trackingStatus = if (blurEnabled) "Off" else "Searching…"
+                            cameraStatus = "Updating camera pipeline…"
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (blurEnabled) "Turn blur off" else "Turn blur on")
+                    }
+                    Button(
+                        onClick = {
+                            if (recordingReference.get() != null) {
+                                recordingReference.get()?.stop()
+                                recordingStatus = "Saving recording…"
+                            } else if (
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                            ) {
+                                beginRecording(withAudio = true)
+                            } else {
+                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        enabled = videoCapture != null || activeRecording,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (activeRecording) "Stop recording" else "Record video")
+                    }
+                }
+                if (focusMarker != null) {
+                    Button(
+                        onClick = {
+                            camera?.cameraControl?.cancelFocusAndMetering()
+                            focusMarker = null
+                            focusStatus = "Continuous autofocus"
+                        },
+                        enabled = !activeRecording
+                    ) {
+                        Text("Unlock focus")
+                    }
                 }
                 Text(
-                    if (blurEnabled) {
-                        "Blur uses a smoothed segmentation mask. A lightweight object tracker checks every third analyzed frame."
+                    if (activeRecording) {
+                        "● REC $recordingDuration · $recordingStatus"
                     } else {
-                        "Clear mode uses CameraX Preview directly. Segmentation and object tracking are stopped."
+                        recordingStatus
+                    },
+                    color = if (activeRecording) Color(0xFFFF7474) else Color(0xFF9BA8BC),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    if (blurEnabled) {
+                        "The saved MP4 uses the same GPU blur effect as the live preview."
+                    } else {
+                        "Clear mode records the normal camera feed. Turn blur on before recording to save the blurred result."
                     },
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
@@ -194,32 +422,65 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    DisposableEffect(lifecycleOwner, hasCameraPermission, blurEnabled, blurSurface) {
+    DisposableEffect(lifecycleOwner, hasCameraPermission, blurEnabled, previewView) {
         if (!hasCameraPermission) {
-            onDispose { blurSurface?.release() }
+            camera = null
+            videoCapture = null
+            onDispose {
+                recordingReference.getAndSet(null)?.stop()
+            }
         } else {
-            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
             var cameraProvider: ProcessCameraProvider? = null
-            var analyzer: PersonSegmentationAnalyzer? = null
+            var analyzer: PortraitSegmentationAnalyzer? = null
+            var processor: PortraitBlurProcessor? = null
+            var effectExecutor: ExecutorService? = null
             var disposed = false
 
-            val listener = Runnable {
-                if (disposed) return@Runnable
+            val providerFuture = ProcessCameraProvider.getInstance(context)
+            providerFuture.addListener({
+                if (disposed) return@addListener
                 try {
-                    val provider = cameraProviderFuture.get()
+                    val provider = providerFuture.get()
                     cameraProvider = provider
                     provider.unbindAll()
 
+                    val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
+                    val preview = Preview.Builder()
+                        .setTargetRotation(rotation)
+                        .build()
+                        .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+                    // FHD recording; the blur passes themselves run at half resolution.
+                    val recorder = Recorder.Builder()
+                        .setQualitySelector(QualitySelector.from(Quality.FHD))
+                        .build()
+                    val video = VideoCapture.Builder(recorder)
+                        .setTargetRotation(rotation)
+                        .build()
+
+                    val groupBuilder = UseCaseGroup.Builder()
+                        .addUseCase(preview)
+                        .addUseCase(video)
+
                     if (blurEnabled) {
-                        val surface = checkNotNull(blurSurface)
-                        val activeAnalyzer = PersonSegmentationAnalyzer(
-                            onFrame = { bitmap, mask, maskWidth, maskHeight, boxes ->
-                                surface.submitFrame(bitmap, mask, maskWidth, maskHeight, boxes)
+                        val activeProcessor = PortraitBlurProcessor()
+                        processor = activeProcessor
+                        effectExecutor = Executors.newSingleThreadExecutor()
+                        val effect = PortraitBlurEffect(
+                            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+                            checkNotNull(effectExecutor),
+                            activeProcessor
+                        )
+                        groupBuilder.addEffect(effect)
+
+                        val activeAnalyzer = PortraitSegmentationAnalyzer(
+                            onMask = { bytes, width, height ->
+                                activeProcessor.submitMask(bytes, width, height)
                             },
-                            onProgress = {
-                                context.mainExecutor.execute { processedFrames += 10 }
+                            onProgress = { count ->
+                                context.mainExecutor.execute { processedFrames = count }
                             },
-                            onTracking = { status, _ ->
+                            onTracking = { status ->
                                 context.mainExecutor.execute {
                                     if (blurEnabled) trackingStatus = status
                                 }
@@ -229,50 +490,53 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
 
                         val analysis = ImageAnalysis.Builder()
                             .setTargetResolution(Size(640, 480))
+                            .setTargetRotation(rotation)
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                             .build()
-                            .also { it.setAnalyzer(AnalysisExecutor.instance, activeAnalyzer) }
+                            .also { it.setAnalyzer(analysisExecutor, activeAnalyzer) }
+                        groupBuilder.addUseCase(analysis)
+                    }
 
-                        provider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            analysis
-                        )
+                    val boundCamera = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        groupBuilder.build()
+                    )
+                    camera = boundCamera
+                    videoCapture = video
+                    cameraStatus = if (blurEnabled) {
+                        "Camera ready · blur effect enabled"
                     } else {
-                        val preview = Preview.Builder().build().also {
-                            it.setSurfaceProvider(previewView.surfaceProvider)
-                        }
-                        provider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview
-                        )
+                        "Camera ready"
                     }
                 } catch (error: Exception) {
-                    android.util.Log.e("BlurVideo", "Unable to bind rear camera", error)
+                    cameraStatus = "Camera setup failed: ${error.message ?: "unknown error"}"
+                    camera = null
+                    videoCapture = null
+                    android.util.Log.e("BlurVideo", "Unable to bind camera use cases", error)
                 }
-            }
-            cameraProviderFuture.addListener(listener, context.mainExecutor)
+            }, context.mainExecutor)
 
             onDispose {
                 disposed = true
                 cameraProvider?.unbindAll()
                 analyzer?.close()
-                blurSurface?.release()
+                processor?.release()
+                effectExecutor?.shutdown()
+                camera = null
+                videoCapture = null
+                recordingReference.getAndSet(null)?.stop()
+                activeRecording = false
             }
         }
     }
 }
 
-private object AnalysisExecutor {
-    val instance = Executors.newSingleThreadExecutor()
-}
-
-private class PersonSegmentationAnalyzer(
-    private val onFrame: (Bitmap, ByteArray, Int, Int, List<TrackedObjectBox>) -> Unit,
-    private val onProgress: () -> Unit,
-    private val onTracking: (String, List<TrackedObjectBox>) -> Unit
+private class PortraitSegmentationAnalyzer(
+    private val onMask: (ByteArray, Int, Int) -> Unit,
+    private val onProgress: (Int) -> Unit,
+    private val onTracking: (String) -> Unit
 ) : ImageAnalysis.Analyzer {
     private val segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
@@ -280,8 +544,6 @@ private class PersonSegmentationAnalyzer(
             .enableRawSizeMask()
             .build()
     )
-    // ML Kit STREAM_MODE assigns a stable tracking ID to the most prominent
-    // object. We sample every third accepted frame to limit extra inference.
     private val objectDetector = ObjectDetection.getClient(
         ObjectDetectorOptions.Builder()
             .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
@@ -289,22 +551,23 @@ private class PersonSegmentationAnalyzer(
     )
     private val processing = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
-    @Volatile private var latestTrackingBoxes: List<TrackedObjectBox> = emptyList()
     private var completedFrames = 0
     private var analyzedFrames = 0
 
     override fun analyze(imageProxy: androidx.camera.core.ImageProxy) {
         val mediaImage = imageProxy.image
-        if (mediaImage == null || closed.get() || !processing.compareAndSet(false, true)) {
+        if (
+            mediaImage == null ||
+            closed.get() ||
+            !processing.compareAndSet(false, true)
+        ) {
             imageProxy.close()
             return
         }
 
+        val rotation = imageProxy.imageInfo.rotationDegrees
         val input = try {
-            InputImage.fromMediaImage(
-                mediaImage,
-                imageProxy.imageInfo.rotationDegrees
-            )
+            InputImage.fromMediaImage(mediaImage, rotation)
         } catch (error: Exception) {
             processing.set(false)
             imageProxy.close()
@@ -323,42 +586,38 @@ private class PersonSegmentationAnalyzer(
 
         try {
             segmenter.process(input)
-                .addOnSuccessListener { mask ->
+                .addOnSuccessListener(AnalysisExecutor.instance) { mask ->
                     if (closed.get()) return@addOnSuccessListener
                     try {
-                        val rawBitmap = imageProxy.toBitmap()
-                        val rotation = imageProxy.imageInfo.rotationDegrees
-                        val uprightBitmap = rotateBitmap(rawBitmap, rotation)
-                        if (uprightBitmap !== rawBitmap) rawBitmap.recycle()
-
                         val maskWidth = mask.width
                         val maskHeight = mask.height
                         val values = mask.buffer.duplicate()
                             .order(ByteOrder.nativeOrder())
+                            .apply { rewind() }
                             .asFloatBuffer()
-                        val maskBytes = ByteArray(maskWidth * maskHeight)
-                        for (index in maskBytes.indices) {
-                            val confidence = values.get().coerceIn(0f, 1f)
-                            maskBytes[index] = (confidence * 255f).toInt().toByte()
+                        val uprightBytes = ByteArray(maskWidth * maskHeight)
+                        for (index in uprightBytes.indices) {
+                            uprightBytes[index] =
+                                (values.get().coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
                         }
 
-                        onFrame(
-                            uprightBitmap,
-                            maskBytes,
+                        val sensorMask = rotateMaskToSensor(
+                            uprightBytes,
                             maskWidth,
                             maskHeight,
-                            latestTrackingBoxes
+                            rotation
                         )
+                        onMask(sensorMask.bytes, sensorMask.width, sensorMask.height)
                         completedFrames++
-                        if (completedFrames % 10 == 0) onProgress()
+                        if (completedFrames % 10 == 0) onProgress(completedFrames)
                     } catch (error: Exception) {
-                        android.util.Log.w("BlurVideo", "Unable to prepare GPU frame", error)
+                        android.util.Log.w("BlurVideo", "Unable to prepare segmentation mask", error)
                     }
                 }
-                .addOnFailureListener { error ->
+                .addOnFailureListener(AnalysisExecutor.instance) { error ->
                     android.util.Log.w("BlurVideo", "Person segmentation failed", error)
                 }
-                .addOnCompleteListener { finishTask() }
+                .addOnCompleteListener(AnalysisExecutor.instance) { finishTask() }
         } catch (error: Exception) {
             android.util.Log.w("BlurVideo", "Unable to start segmentation", error)
             finishTask()
@@ -367,66 +626,95 @@ private class PersonSegmentationAnalyzer(
         if (runObjectDetection) {
             try {
                 objectDetector.process(input)
-                    .addOnSuccessListener { objects ->
+                    .addOnSuccessListener(AnalysisExecutor.instance) { objects ->
                         if (closed.get()) return@addOnSuccessListener
-                        val rotation = imageProxy.imageInfo.rotationDegrees
-                        val uprightWidth = if (rotation == 90 || rotation == 270) {
-                            imageProxy.height
-                        } else {
-                            imageProxy.width
-                        }
-                        val uprightHeight = if (rotation == 90 || rotation == 270) {
-                            imageProxy.width
-                        } else {
-                            imageProxy.height
-                        }
-                        val boxes = objects.map { detected ->
-                            val rect = detected.boundingBox
-                            TrackedObjectBox(
-                                trackingId = detected.trackingId,
-                                left = (rect.left.toFloat() / uprightWidth).coerceIn(0f, 1f),
-                                top = (rect.top.toFloat() / uprightHeight).coerceIn(0f, 1f),
-                                right = (rect.right.toFloat() / uprightWidth).coerceIn(0f, 1f),
-                                bottom = (rect.bottom.toFloat() / uprightHeight).coerceIn(0f, 1f)
-                            )
-                        }
-                        latestTrackingBoxes = boxes
                         val prominent = objects.firstOrNull()
-                        val status = when {
-                            prominent == null -> "No object detected"
-                            prominent.trackingId != null -> "Object #${prominent.trackingId}"
-                            else -> "Object detected"
-                        }
-                        onTracking(status, boxes)
+                        onTracking(
+                            when {
+                                prominent == null -> "No object detected"
+                                prominent.trackingId != null ->
+                                    "Tracking object #${prominent.trackingId}"
+                                else -> "Object detected"
+                            }
+                        )
                     }
-                    .addOnFailureListener { error ->
+                    .addOnFailureListener(AnalysisExecutor.instance) { error ->
                         android.util.Log.w("BlurVideo", "Object tracking failed", error)
-                        latestTrackingBoxes = emptyList()
-                        onTracking("Unavailable", emptyList())
+                        onTracking("Unavailable")
                     }
-                    .addOnCompleteListener { finishTask() }
+                    .addOnCompleteListener(AnalysisExecutor.instance) { finishTask() }
             } catch (error: Exception) {
                 android.util.Log.w("BlurVideo", "Unable to start object tracking", error)
-                latestTrackingBoxes = emptyList()
-                onTracking("Unavailable", emptyList())
+                onTracking("Unavailable")
                 finishTask()
             }
         }
     }
 
-    private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
-        if (degrees == 0) return bitmap
-        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    private fun rotateMaskToSensor(
+        bytes: ByteArray,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int
+    ): MaskFrameData {
+        val rotation = ((rotationDegrees % 360) + 360) % 360
+        if (rotation == 0) return MaskFrameData(bytes, width, height)
+
+        if (rotation == 180) {
+            val output = ByteArray(bytes.size)
+            for (y in 0 until height) {
+                for (x in 0 until width) {
+                    output[y * width + x] =
+                        bytes[(height - 1 - y) * width + (width - 1 - x)]
+                }
+            }
+            return MaskFrameData(output, width, height)
+        }
+
+        if (rotation != 90 && rotation != 270) {
+            return MaskFrameData(bytes, width, height)
+        }
+
+        // ML Kit sees an upright image; the OES camera texture remains in
+        // sensor orientation. Rotate only the small mask back on the CPU.
+        val rawWidth = height
+        val rawHeight = width
+        val output = ByteArray(rawWidth * rawHeight)
+        for (y in 0 until rawHeight) {
+            for (x in 0 until rawWidth) {
+                val sourceX: Int
+                val sourceY: Int
+                if (rotation == 90) {
+                    sourceX = rawHeight - 1 - y
+                    sourceY = x
+                } else {
+                    sourceX = y
+                    sourceY = rawWidth - 1 - x
+                }
+                output[y * rawWidth + x] = bytes[sourceY * width + sourceX]
+            }
+        }
+        return MaskFrameData(output, rawWidth, rawHeight)
     }
 
     fun close() {
-        closed.set(true)
-        segmenter.close()
-        objectDetector.close()
+        if (closed.compareAndSet(false, true)) {
+            segmenter.close()
+            objectDetector.close()
+        }
     }
+
+    private data class MaskFrameData(
+        val bytes: ByteArray,
+        val width: Int,
+        val height: Int
+    )
 
     companion object {
         private const val OBJECT_DETECTION_INTERVAL = 3
     }
+}
+
+private object AnalysisExecutor {
+    val instance = Executors.newSingleThreadExecutor()
 }
