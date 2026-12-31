@@ -481,10 +481,12 @@ class PortraitBlurProcessor : SurfaceProcessor {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, inputTexture)
         GLES20.glUniform1i(externalInputLocation, 0)
         GLES20.glUniformMatrix4fv(externalMatrixLocation, 1, false, textureMatrix, 0)
+        // The destination is half-resolution. Use its texel size here
+        // too, matching the previous working renderer's symmetric kernel.
         GLES20.glUniform2f(
             externalTexelLocation,
-            1f / size.width.coerceAtLeast(1),
-            1f / size.height.coerceAtLeast(1)
+            1f / blurWidth.coerceAtLeast(1),
+            1f / blurHeight.coerceAtLeast(1)
         )
         GLES20.glUniform2f(externalDirectionLocation, 1f, 0f)
         GLES20.glUniform1f(externalRadiusLocation, BLUR_RADIUS)
