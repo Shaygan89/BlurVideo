@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.util.Log
 import org.tensorflow.lite.Interpreter
-import org.tensorflow.lite.gpu.GpuDelegate
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -29,7 +28,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * MiDaS v2.1 Small inverse-depth estimation with LiteRT GPU.
+ * MiDaS v2.1 Small inverse-depth estimation with the LiteRT CPU Interpreter.
  * Near surfaces produce brighter values; distant surfaces produce darker values.
  * The resulting ordering is relative and is not a measurement in metres.
  */
@@ -50,11 +49,9 @@ class MiDaSDepthEstimator(
 
     private data class RuntimeState(
         val interpreter: Interpreter,
-        val gpuDelegate: GpuDelegate?,
         val inputBuffer: ByteBuffer,
         val outputBuffer: ByteBuffer,
-        val outputElements: Int,
-        val accelerator: String
+        val outputElements: Int
     )
 
     private data class PreparedFrame(
@@ -157,32 +154,17 @@ class MiDaSDepthEstimator(
         if (closed.get()) return
 
         var interpreter: Interpreter? = null
-        var gpuDelegate: GpuDelegate? = null
-
         try {
             val modelBuffer = FileInputStream(file).channel.use { channel ->
                 channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size())
             }
 
-            var accelerator = "CPU"
-
-            // Try GPU first. If delegate creation or graph preparation fails,
-            // release it and create a CPU interpreter instead.
-            try {
-                gpuDelegate = GpuDelegate()
-                interpreter = createInterpreter(modelBuffer, gpuDelegate)
-                accelerator = "GPU"
-            } catch (gpuError: Exception) {
-                Log.w(TAG, "MiDaS GPU delegate unavailable; falling back to CPU", gpuError)
-                runCatching { interpreter?.close() }
-                interpreter = null
-                runCatching { gpuDelegate?.close() }
-                gpuDelegate = null
-            }
-
-            if (interpreter == null) {
-                interpreter = createInterpreter(modelBuffer, null)
-            }
+            // Keep depth inference on the CPU Interpreter path. The previous
+            // GPU delegate dependency failed during initialization on device.
+            interpreter = Interpreter(
+                modelBuffer,
+                Interpreter.Options().setNumThreads(4)
+            )
 
             val activeInterpreter = interpreter
                 ?: throw IllegalStateException("MiDaS interpreter was not created")
@@ -197,42 +179,28 @@ class MiDaSDepthEstimator(
 
             val state = RuntimeState(
                 interpreter = activeInterpreter,
-                gpuDelegate = gpuDelegate,
                 inputBuffer = ByteBuffer.allocateDirect(inputElements * Float.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder()),
                 outputBuffer = ByteBuffer.allocateDirect(outputElements * Float.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder()),
-                outputElements = outputElements,
-                accelerator = accelerator
+                outputElements = outputElements
             )
             if (closed.get()) {
                 activeInterpreter.close()
-                runCatching { gpuDelegate?.close() }
                 return
             }
 
             runtime.set(state)
-            onStatus("MiDaS active · $accelerator · relative depth")
-            Log.i(TAG, "MiDaS standalone TFLite initialized on $accelerator")
+            onStatus("MiDaS active · CPU · relative depth")
+            Log.i(TAG, "MiDaS LiteRT Interpreter initialized on CPU")
         } catch (error: Exception) {
             runCatching { interpreter?.close() }
-            runCatching { gpuDelegate?.close() }
             Log.e(TAG, "MiDaS initialization failed; using segmentation-only blur", error)
             if (!closed.get()) {
                 onDepth(null, 0, 0)
                 onStatus("Depth unavailable · using segmentation-only blur")
             }
         }
-    }
-
-    private fun createInterpreter(
-        modelBuffer: ByteBuffer,
-        gpuDelegate: GpuDelegate?
-    ): Interpreter {
-        modelBuffer.rewind()
-        val options = Interpreter.Options().setNumThreads(4)
-        if (gpuDelegate != null) options.addDelegate(gpuDelegate)
-        return Interpreter(modelBuffer, options)
     }
 
     private fun prepareFrame(
@@ -495,7 +463,6 @@ class MiDaSDepthEstimator(
     private fun disableRuntime() {
         runtime.getAndSet(null)?.let { active ->
             runCatching { active.interpreter.close() }
-            runCatching { active.gpuDelegate?.close() }
         }
     }
 
