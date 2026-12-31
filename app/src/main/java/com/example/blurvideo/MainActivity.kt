@@ -45,7 +45,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.blurvideo.ui.theme.BlurVideoTheme
 import com.google.mlkit.vision.common.InputImage
@@ -68,6 +67,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BlurVideoScreen() {
     val context = LocalContext.current
+    var processedFrames by remember { mutableIntStateOf(0) }
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -100,7 +100,7 @@ private fun BlurVideoScreen() {
                 if (hasCameraPermission) {
                     CameraPreview(
                         modifier = Modifier.fillMaxSize(),
-                        onSegmentationFrame = { /* status is updated by analyzer below */ }
+                        onSegmentationFrame = { processedFrames++ }
                     )
                 } else {
                     Column(
@@ -132,10 +132,10 @@ private fun BlurVideoScreen() {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF56D69A)))
                     Spacer(Modifier.size(8.dp))
-                    Text("Camera preview + person segmentation", color = Color.White)
+                    Text("Person segmentation: ${if (processedFrames > 0) "running" else "starting"}", color = Color.White)
                 }
                 Text(
-                    "This phase verifies the main rear camera and runs live person-mask detection. " +
+                    "Processed frames: $processedFrames. This phase verifies the main rear camera and live person-mask detection. " +
                         "Background blur and video recording are the next pipeline stages.",
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
