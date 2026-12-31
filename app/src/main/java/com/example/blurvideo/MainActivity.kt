@@ -3,6 +3,7 @@ package com.example.blurvideo
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
@@ -76,6 +77,7 @@ import com.google.mlkit.vision.objects.ObjectDetection
 import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -116,6 +118,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     var activeRecording by remember { mutableStateOf(false) }
     var recordingStatus by remember { mutableStateOf("Ready to record") }
     var trackingStatus by remember { mutableStateOf("Off") }
+    var segmentationEngineStatus by remember { mutableStateOf("Off") }
     var cameraStatus by remember { mutableStateOf("Starting camera…") }
     var focusStatus by remember { mutableStateOf("Tap the preview to focus") }
     var focusMarker by remember { mutableStateOf<Offset?>(null) }
@@ -386,6 +389,11 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
+                    "Segmentation model: $segmentationEngineStatus",
+                    color = Color(0xFF9BA8BC),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
                     "Object tracking: $trackingStatus",
                     color = Color(0xFF9BA8BC),
                     style = MaterialTheme.typography.bodySmall
@@ -413,6 +421,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                         onClick = {
                             blurEnabled = !blurEnabled
                             trackingStatus = if (blurEnabled) "Off" else "Searching…"
+                            segmentationEngineStatus = if (blurEnabled) "Off" else "Loading detailed segmentation…"
                             trackedBox = null
                             focusMarker = null
                             focusStatus = "Tap the preview to focus"
@@ -570,9 +579,15 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                                 groupBuilder.addEffect(effect)
 
                                 val activeAnalyzer = PortraitSegmentationAnalyzer(
+                                    context = context.applicationContext,
                                     callbackExecutor = analysisExecutor,
                                     mainExecutor = context.mainExecutor,
                                     previewView = previewView,
+                                    onEngineStatus = { status ->
+                                        context.mainExecutor.execute {
+                                            segmentationEngineStatus = status
+                                        }
+                                    },
                                     onMask = { bytes, width, height ->
                                         activeProcessor.submitMask(bytes, width, height)
                                     },
@@ -594,7 +609,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                                     .setTargetResolution(Size(640, 480))
                                     .setTargetRotation(rotation)
                                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                                     .build()
                                     .also { it.setAnalyzer(analysisExecutor, activeAnalyzer) }
                                 groupBuilder.addUseCase(analysis)
@@ -653,9 +668,11 @@ private data class TrackedObjectBox(
 )
 
 private class PortraitSegmentationAnalyzer(
+    context: android.content.Context,
     private val callbackExecutor: ExecutorService,
     private val mainExecutor: Executor,
     private val previewView: PreviewView,
+    private val onEngineStatus: (String) -> Unit,
     private val onMask: (ByteArray, Int, Int) -> Unit,
     private val onProgress: (Int) -> Unit,
     private val onTracking: (String, TrackedObjectBox?) -> Unit
@@ -669,6 +686,14 @@ private class PortraitSegmentationAnalyzer(
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
             .enableRawSizeMask()
             .build()
+    )
+    private val advancedSegmenter = MediaPipePortraitSegmenter(
+        context = context,
+        inferenceExecutor = callbackExecutor,
+        onStatus = onEngineStatus,
+        onFailure = { message ->
+            mainExecutor.execute { onEngineStatus(message) }
+        }
     )
     private val objectDetector = ObjectDetection.getClient(
         ObjectDetectorOptions.Builder()
@@ -689,9 +714,7 @@ private class PortraitSegmentationAnalyzer(
     private var missedObjectFrames = 0
 
     override fun analyze(imageProxy: androidx.camera.core.ImageProxy) {
-        val mediaImage = imageProxy.image
         if (
-            mediaImage == null ||
             closed.get() ||
             !processing.compareAndSet(false, true)
         ) {
@@ -700,11 +723,20 @@ private class PortraitSegmentationAnalyzer(
         }
 
         val rotation = imageProxy.imageInfo.rotationDegrees
-        val input = try {
-            InputImage.fromMediaImage(mediaImage, rotation)
+        val bitmap = try {
+            imageProxyToBitmap(imageProxy)
         } catch (error: Exception) {
             processing.set(false)
             imageProxy.close()
+            android.util.Log.w("BlurVideo", "Unable to convert camera RGBA frame", error)
+            return
+        }
+        val input = try {
+            InputImage.fromBitmap(bitmap, rotation)
+        } catch (error: Exception) {
+            processing.set(false)
+            imageProxy.close()
+            if (!bitmap.isRecycled) bitmap.recycle()
             android.util.Log.w("BlurVideo", "Unable to prepare ML input", error)
             return
         }
@@ -721,51 +753,68 @@ private class PortraitSegmentationAnalyzer(
             if (remainingTasks.decrementAndGet() == 0) {
                 processing.set(false)
                 imageProxy.close()
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
 
-        try {
-            segmenter.process(input)
-                .addOnSuccessListener(callbackExecutor) { mask ->
-                    if (closed.get()) return@addOnSuccessListener
-                    try {
-                        val maskWidth = mask.width
-                        val maskHeight = mask.height
-                        val values = mask.buffer.duplicate()
-                            .order(ByteOrder.nativeOrder())
-                            .apply { rewind() }
-                            .asFloatBuffer()
-                        val uprightBytes = ByteArray(maskWidth * maskHeight)
-                        for (index in uprightBytes.indices) {
-                            uprightBytes[index] =
-                                (values.get().coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
-                        }
+        val publishMask: (ByteArray, Int, Int) -> Unit = { uprightBytes, maskWidth, maskHeight ->
+            try {
+                val sensorMask = rotateMaskToSensor(
+                    uprightBytes,
+                    maskWidth,
+                    maskHeight,
+                    rotation
+                )
+                val stableMask = stabilizeMask(
+                    sensorMask.bytes,
+                    sensorMask.width,
+                    sensorMask.height
+                )
+                onMask(stableMask, sensorMask.width, sensorMask.height)
+                completedFrames++
+                if (completedFrames % 10 == 0) onProgress(completedFrames)
+            } catch (error: Exception) {
+                android.util.Log.w("BlurVideo", "Unable to prepare segmentation mask", error)
+            }
+        }
 
-                        val sensorMask = rotateMaskToSensor(
-                            uprightBytes,
-                            maskWidth,
-                            maskHeight,
-                            rotation
-                        )
-                        val stableMask = stabilizeMask(
-                            sensorMask.bytes,
-                            sensorMask.width,
-                            sensorMask.height
-                        )
-                        onMask(stableMask, sensorMask.width, sensorMask.height)
-                        completedFrames++
-                        if (completedFrames % 10 == 0) onProgress(completedFrames)
-                    } catch (error: Exception) {
-                        android.util.Log.w("BlurVideo", "Unable to prepare segmentation mask", error)
+        val advancedAccepted = advancedSegmenter.submit(
+            sourceBitmap = bitmap,
+            rotationDegrees = rotation,
+            onMask = publishMask,
+            onComplete = finishTask
+        )
+
+        if (!advancedAccepted) {
+            try {
+                segmenter.process(input)
+                    .addOnSuccessListener(callbackExecutor) { mask ->
+                        if (closed.get()) return@addOnSuccessListener
+                        try {
+                            val maskWidth = mask.width
+                            val maskHeight = mask.height
+                            val values = mask.buffer.duplicate()
+                                .order(ByteOrder.nativeOrder())
+                                .apply { rewind() }
+                                .asFloatBuffer()
+                            val uprightBytes = ByteArray(maskWidth * maskHeight)
+                            for (index in uprightBytes.indices) {
+                                uprightBytes[index] =
+                                    (values.get().coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+                            }
+                            publishMask(uprightBytes, maskWidth, maskHeight)
+                        } catch (error: Exception) {
+                            android.util.Log.w("BlurVideo", "Unable to prepare segmentation mask", error)
+                        }
                     }
-                }
-                .addOnFailureListener(callbackExecutor) { error ->
-                    android.util.Log.w("BlurVideo", "Person segmentation failed", error)
-                }
-                .addOnCompleteListener(callbackExecutor) { finishTask() }
-        } catch (error: Exception) {
-            android.util.Log.w("BlurVideo", "Unable to start segmentation", error)
-            finishTask()
+                    .addOnFailureListener(callbackExecutor) { error ->
+                        android.util.Log.w("BlurVideo", "Person segmentation failed", error)
+                    }
+                    .addOnCompleteListener(callbackExecutor) { finishTask() }
+            } catch (error: Exception) {
+                android.util.Log.w("BlurVideo", "Unable to start segmentation", error)
+                finishTask()
+            }
         }
 
         if (runObjectDetection) {
@@ -871,6 +920,33 @@ private class PortraitSegmentationAnalyzer(
         }
     }
 
+    private fun imageProxyToBitmap(
+        imageProxy: androidx.camera.core.ImageProxy
+    ): Bitmap {
+        require(imageProxy.planes.isNotEmpty()) { "RGBA ImageProxy has no planes" }
+        val plane = imageProxy.planes[0]
+        val rowBytes = imageProxy.width * 4
+        val source = plane.buffer.duplicate()
+        val packed = ByteBuffer.allocateDirect(rowBytes * imageProxy.height)
+
+        for (row in 0 until imageProxy.height) {
+            val rowStart = row * plane.rowStride
+            source.position(rowStart)
+            source.limit(rowStart + rowBytes)
+            packed.put(source)
+            source.limit(source.capacity())
+        }
+        packed.flip()
+
+        return Bitmap.createBitmap(
+            imageProxy.width,
+            imageProxy.height,
+            Bitmap.Config.ARGB_8888
+        ).apply {
+            copyPixelsFromBuffer(packed)
+        }
+    }
+
     /**
      * Reduce one-frame confidence flicker while responding quickly to real
      * silhouette changes. Large deltas use a high new-frame weight to avoid
@@ -957,6 +1033,7 @@ private class PortraitSegmentationAnalyzer(
 
     fun close() {
         if (closed.compareAndSet(false, true)) {
+            advancedSegmenter.close()
             segmenter.close()
             objectDetector.close()
             previousMask = null

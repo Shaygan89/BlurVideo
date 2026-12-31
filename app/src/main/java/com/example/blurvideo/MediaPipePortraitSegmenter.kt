@@ -1,0 +1,335 @@
+package com.example.blurvideo
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.SystemClock
+import android.util.Log
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.ByteBufferExtractor
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
+import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenterResult
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Optional higher-detail person matte based on MediaPipe's six-class selfie model.
+ *
+ * The model separates background, hair, body skin, face skin, clothes and
+ * accessories. Its six confidence maps are collapsed into one foreground
+ * confidence mask, so the GL compositor can preserve the complete person.
+ *
+ * A verified model is downloaded once into app-private storage. Until it is
+ * ready, the caller should continue using ML Kit's bundled selfie segmenter.
+ */
+class MediaPipePortraitSegmenter(
+    context: Context,
+    private val inferenceExecutor: Executor,
+    private val onStatus: (String) -> Unit,
+    private val onFailure: (String) -> Unit
+) {
+    private val appContext = context.applicationContext
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val closed = AtomicBoolean(false)
+    private val model = AtomicReference<ImageSegmenter?>(null)
+    private val pendingFrame = AtomicReference<PendingFrame?>(null)
+    private val lastTimestamp = AtomicLong(0L)
+
+    private data class PendingFrame(
+        val sourceBitmap: Bitmap,
+        val modelBitmap: Bitmap,
+        val maskCallback: (ByteArray, Int, Int) -> Unit,
+        val completion: () -> Unit
+    )
+
+    init {
+        onStatus("Downloading detailed person model…")
+        downloadExecutor.execute {
+            val modelFile = try {
+                ensureModelFile()
+            } catch (error: Exception) {
+                Log.w(TAG, "Advanced segmentation model download failed", error)
+                onStatus("Using standard person segmentation · model download failed")
+                null
+            }
+
+            if (modelFile != null && !closed.get()) {
+                inferenceExecutor.execute {
+                    if (closed.get()) return@execute
+                    initializeSegmenter(modelFile)
+                }
+            }
+        }
+    }
+
+    fun isReady(): Boolean = model.get() != null && !closed.get()
+
+    /**
+     * Enqueues one frame for MediaPipe. The input must be ARGB_8888.
+     * Returns false if the model is not ready or the frame could not be queued;
+     * the caller can then process that frame with its existing ML Kit fallback.
+     */
+    fun submit(
+        sourceBitmap: Bitmap,
+        rotationDegrees: Int,
+        onMask: (ByteArray, Int, Int) -> Unit,
+        onComplete: () -> Unit
+    ): Boolean {
+        if (closed.get()) return false
+        val activeModel = model.get() ?: return false
+
+        val modelBitmap = try {
+            makeUprightCopy(sourceBitmap, rotationDegrees)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not rotate frame for MediaPipe", error)
+            return false
+        }
+
+        val frame = PendingFrame(sourceBitmap, modelBitmap, onMask, onComplete)
+        if (!pendingFrame.compareAndSet(null, frame)) {
+            modelBitmap.recycle()
+            return false
+        }
+
+        val timestamp = lastTimestamp.updateAndGet { previous ->
+            maxOf(SystemClock.uptimeMillis(), previous + 1L)
+        }
+
+        return try {
+            activeModel.segmentAsync(BitmapImageBuilder(modelBitmap).build(), timestamp)
+            true
+        } catch (error: Exception) {
+            Log.w(TAG, "MediaPipe rejected frame; ML Kit fallback will be used", error)
+            if (pendingFrame.compareAndSet(frame, null)) {
+                releaseFrame(frame, invokeCompletion = false)
+            }
+            model.compareAndSet(activeModel, null)
+            runCatching { activeModel.close() }
+            onFailure("Advanced segmentation stopped · using standard person segmentation")
+            false
+        }
+    }
+
+    private fun initializeSegmenter(modelFile: File) {
+        if (closed.get()) return
+
+        fun create(delegate: Delegate): ImageSegmenter {
+            val baseOptions = BaseOptions.builder()
+                .setModelAssetPath(modelFile.absolutePath)
+                .setDelegate(delegate)
+                .build()
+
+            val options = ImageSegmenter.ImageSegmenterOptions.builder()
+                .setBaseOptions(baseOptions)
+                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setOutputCategoryMask(false)
+                .setOutputConfidenceMasks(true)
+                .setResultListener { result, inputImage ->
+                    handleResult(result, inputImage)
+                }
+                .setErrorListener { error ->
+                    handleError(error)
+                }
+                .build()
+
+            return ImageSegmenter.createFromOptions(appContext, options)
+        }
+
+        try {
+            val gpuModel = create(Delegate.GPU)
+            if (closed.get()) {
+                gpuModel.close()
+                return
+            }
+            model.set(gpuModel)
+            onStatus("Advanced segmentation active · GPU")
+            Log.i(TAG, "MediaPipe multiclass segmentation initialized on GPU")
+        } catch (gpuError: Exception) {
+            Log.w(TAG, "MediaPipe GPU delegate unavailable; trying CPU", gpuError)
+            try {
+                val cpuModel = create(Delegate.CPU)
+                if (closed.get()) {
+                    cpuModel.close()
+                    return
+                }
+                model.set(cpuModel)
+                onStatus("Advanced segmentation active · CPU")
+                Log.i(TAG, "MediaPipe multiclass segmentation initialized on CPU")
+            } catch (cpuError: Exception) {
+                Log.e(TAG, "MediaPipe initialization failed; keeping ML Kit fallback", cpuError)
+                onStatus("Using standard person segmentation · advanced model unsupported")
+                onFailure("Advanced model could not start; standard segmentation remains active")
+            }
+        }
+    }
+
+    private fun handleResult(result: ImageSegmenterResult, inputImage: com.google.mediapipe.framework.image.MPImage) {
+        val frame = pendingFrame.getAndSet(null)
+        if (frame == null) return
+
+        try {
+            val masks = result.confidenceMasks().orElse(null)
+            if (masks.isNullOrEmpty()) {
+                onFailure("Advanced model returned no confidence masks")
+            } else {
+                // In the multiclass selfie model, channel zero is background.
+                // The complement retains hair, skin, clothing and accessories.
+                val backgroundMask = masks[0]
+                val width = backgroundMask.width
+                val height = backgroundMask.height
+                val values = ByteBufferExtractor.extract(backgroundMask)
+                    .duplicate()
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+
+                val pixelCount = width * height
+                if (values.remaining() >= pixelCount) {
+                    val foreground = ByteArray(pixelCount)
+                    for (index in 0 until pixelCount) {
+                        val backgroundConfidence = values.get(index).coerceIn(0f, 1f)
+                        foreground[index] = (
+                            (1f - backgroundConfidence) * 255f + 0.5f
+                        ).toInt().coerceIn(0, 255).toByte()
+                    }
+                    frame.maskCallback(foreground, width, height)
+                } else {
+                    onFailure("Advanced model returned an incomplete mask")
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not extract MediaPipe confidence mask", error)
+            onFailure("Advanced mask processing failed; standard segmentation remains available")
+        } finally {
+            result.confidenceMasks().orElse(null)?.forEach { mask ->
+                // Mask MPImages are owned by the result graph; close is best-effort.
+                runCatching { mask.close() }
+            }
+            runCatching { inputImage.close() }
+            releaseFrame(frame, invokeCompletion = true)
+        }
+    }
+
+    private fun handleError(error: RuntimeException) {
+        Log.w(TAG, "MediaPipe live segmentation error", error)
+        val frame = pendingFrame.getAndSet(null)
+        if (frame != null) releaseFrame(frame, invokeCompletion = true)
+        onFailure("Advanced segmentation error · using standard person segmentation")
+    }
+
+    private fun releaseFrame(frame: PendingFrame, invokeCompletion: Boolean) {
+        if (frame.modelBitmap !== frame.sourceBitmap && !frame.modelBitmap.isRecycled) {
+            frame.modelBitmap.recycle()
+        }
+        if (invokeCompletion) frame.completion()
+    }
+
+    private fun makeUprightCopy(source: Bitmap, rotationDegrees: Int): Bitmap {
+        val rotation = ((rotationDegrees % 360) + 360) % 360
+        if (rotation == 0) {
+            return source.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw IllegalStateException("Could not copy camera frame")
+        }
+        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+        return Bitmap.createBitmap(
+            source, 0, 0, source.width, source.height, matrix, true
+        )
+    }
+
+    private fun ensureModelFile(): File {
+        val modelDirectory = File(appContext.filesDir, "vision-models")
+        if (!modelDirectory.exists() && !modelDirectory.mkdirs()) {
+            throw IllegalStateException("Could not create model directory")
+        }
+
+        val destination = File(modelDirectory, MODEL_FILENAME)
+        if (destination.exists() && sha256(destination) == MODEL_SHA256) return destination
+        if (destination.exists()) destination.delete()
+
+        val temporary = File(modelDirectory, "$MODEL_FILENAME.download")
+        val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20_000
+            readTimeout = 60_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "BlurVideo/1.0 Android")
+        }
+
+        try {
+            connection.connect()
+            if (connection.responseCode !in 200..299) {
+                throw IllegalStateException("Model server returned HTTP ${connection.responseCode}")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            BufferedInputStream(connection.inputStream).use { input ->
+                BufferedOutputStream(FileOutputStream(temporary)).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        digest.update(buffer, 0, count)
+                        output.write(buffer, 0, count)
+                    }
+                    output.flush()
+                }
+            }
+
+            val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualHash.equals(MODEL_SHA256, ignoreCase = true)) {
+                throw SecurityException("Downloaded model checksum did not match")
+            }
+            if (!temporary.renameTo(destination)) {
+                FileInputStream(temporary).use { input ->
+                    FileOutputStream(destination).use { output -> input.copyTo(output) }
+                }
+                temporary.delete()
+            }
+            return destination
+        } finally {
+            connection.disconnect()
+            if (temporary.exists()) temporary.delete()
+        }
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        downloadExecutor.shutdownNow()
+        pendingFrame.getAndSet(null)?.let { releaseFrame(it, invokeCompletion = true) }
+        model.getAndSet(null)?.let { runCatching { it.close() } }
+    }
+
+    companion object {
+        private const val TAG = "MediaPipePortraitSegmenter"
+        private const val MODEL_FILENAME = "selfie_multiclass_256x256.tflite"
+        private const val MODEL_URL =
+            "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
+        private const val MODEL_SHA256 =
+            "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0"
+    }
+}

@@ -10,6 +10,7 @@ composeBom = "2024.09.00"
 cameraX = "1.4.2"
 mlKitSegmentation = "16.0.0-beta6"
 mlKitObjectDetection = "17.0.2"
+mediaPipeTasksVision = "1.4.0"
 
 [libraries]
 androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "cameraX" }
@@ -18,6 +19,7 @@ androidx-camera-view = { group = "androidx.camera", name = "camera-view", versio
 androidx-camera-video = { group = "androidx.camera", name = "camera-video", version.ref = "cameraX" }
 mlkit-selfie-segmentation = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlKitSegmentation" }
 mlkit-vision-objects = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlKitObjectDetection" }
+mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version.ref = "mediaPipeTasksVision" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
