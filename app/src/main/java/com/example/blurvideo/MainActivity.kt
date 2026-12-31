@@ -108,7 +108,7 @@ private fun BlurVideoScreen(lifecycleOwner: androidx.lifecycle.LifecycleOwner) {
                         modifier = Modifier.fillMaxSize(),
                         lifecycleOwner = lifecycleOwner,
                         blurEnabled = blurEnabled,
-                        onSegmentationFrame = { processedFrames++ }
+                        onSegmentationFrame = { processedFrames += 10 }
                     )
                 } else {
                     Column(
@@ -230,7 +230,9 @@ private fun CameraPreview(
             if (disposed) return@Runnable
             val provider = cameraProviderFuture.get()
             cameraProvider = provider
-            val preview = Preview.Builder().build().also {
+            val preview = Preview.Builder()
+                .setTargetResolution(android.util.Size(640, 480))
+                .build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
             val analysis = ImageAnalysis.Builder()
