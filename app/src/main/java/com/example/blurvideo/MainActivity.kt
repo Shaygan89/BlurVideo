@@ -44,8 +44,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.blurvideo.ui.theme.BlurVideoTheme
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
@@ -58,19 +56,19 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             BlurVideoTheme {
-                BlurVideoScreen()
+                BlurVideoScreen(lifecycleOwner = this@MainActivity)
             }
         }
     }
 }
 
 @Composable
-private fun BlurVideoScreen() {
+private fun BlurVideoScreen(lifecycleOwner: androidx.lifecycle.LifecycleOwner) {
     val context = LocalContext.current
     var processedFrames by remember { mutableIntStateOf(0) }
     var hasCameraPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            context.checkSelfPermission(Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
         )
     }
@@ -100,6 +98,7 @@ private fun BlurVideoScreen() {
                 if (hasCameraPermission) {
                     CameraPreview(
                         modifier = Modifier.fillMaxSize(),
+                        lifecycleOwner = lifecycleOwner,
                         onSegmentationFrame = { processedFrames++ }
                     )
                 } else {
@@ -148,10 +147,10 @@ private fun BlurVideoScreen() {
 @Composable
 private fun CameraPreview(
     modifier: Modifier = Modifier,
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     onSegmentationFrame: () -> Unit
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -162,7 +161,7 @@ private fun CameraPreview(
 
     DisposableEffect(lifecycleOwner, previewView, analyzer) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val executor = ContextCompat.getMainExecutor(context)
+        val executor = context.mainExecutor
         var cameraProvider: ProcessCameraProvider? = null
 
         val listener = Runnable {
