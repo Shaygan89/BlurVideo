@@ -49,7 +49,7 @@ class MediaPipeObjectDetector(
     private data class PendingFrame(
         val bitmap: Bitmap,
         val image: MPImage,
-        val callback: (List<DetectedObjectBox>) -> Unit
+        val callback: (List<DetectedObjectBox>?) -> Unit
     )
 
     init {
@@ -75,10 +75,12 @@ class MediaPipeObjectDetector(
     fun submit(
         sourceBitmap: Bitmap,
         rotationDegrees: Int,
-        onResults: (List<DetectedObjectBox>) -> Unit
+        onResults: (List<DetectedObjectBox>?) -> Unit
     ): Boolean {
-        if (closed.get() || detector.get() == null || !busy.compareAndSet(false, true)) {
-            return false
+        if (closed.get() || detector.get() == null) return false
+        if (!busy.compareAndSet(false, true)) {
+            onResults(null)
+            return true
         }
         val upright = try {
             makeUprightCopy(sourceBitmap, rotationDegrees)

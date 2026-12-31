@@ -775,7 +775,7 @@ private class PortraitSegmentationAnalyzer(
             return
         }
 
-        val runObjectDetection = !hasTrackedObject ||
+        val runObjectDetection =
             analyzedFrames++ % OBJECT_DETECTION_INTERVAL == 0
         val analysisOutputTransform = if (runObjectDetection) {
             runCatching { imageTransformFactory.getOutputTransform(imageProxy) }.getOrNull()
@@ -864,6 +864,13 @@ private class PortraitSegmentationAnalyzer(
                 sourceBitmap = bitmap,
                 rotationDegrees = rotation
             ) { detections ->
+                // null means EfficientDet was already busy and intentionally
+                // skipped this frame. Release the CameraX task without
+                // replacing a still-valid tracking result or invoking ML Kit.
+                if (detections == null) {
+                    finishTask()
+                    return@submit
+                }
                 hasTrackedObject = detections.isNotEmpty()
                 val ranked = detections.sortedByDescending { it.score }
                 val status = if (ranked.isEmpty()) {
@@ -887,7 +894,9 @@ private class PortraitSegmentationAnalyzer(
                                 onTracking(status, null)
                             }
                         } else {
-                            val prominent = ranked.first()
+                            val prominent = ranked.firstOrNull {
+                                it.label.equals("person", ignoreCase = true)
+                            } ?: ranked.first()
                             val targetTransform = previewView.outputTransform
                             val box = if (
                                 analysisOutputTransform != null && targetTransform != null
@@ -933,7 +942,10 @@ private class PortraitSegmentationAnalyzer(
                 try {
                     objectDetector.process(input)
                         .addOnSuccessListener(callbackExecutor) { objects ->
-                            if (closed.get()) return@addOnSuccessListener
+                            if (closed.get()) {
+                                finishTask()
+                                return@addOnSuccessListener
+                            }
                             val prominent = objects.firstOrNull()
                             if (prominent == null) {
                                 hasTrackedObject = false
@@ -1143,7 +1155,7 @@ private class PortraitSegmentationAnalyzer(
     )
 
     companion object {
-        private const val OBJECT_DETECTION_INTERVAL = 2
+        private const val OBJECT_DETECTION_INTERVAL = 4
         private const val DEPTH_INTERVAL = 4
     }
 }

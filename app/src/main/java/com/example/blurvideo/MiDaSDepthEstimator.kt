@@ -21,6 +21,7 @@ import java.util.Arrays
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -41,6 +42,9 @@ class MiDaSDepthEstimator(
     private val closed = AtomicBoolean(false)
     private val busy = AtomicBoolean(false)
     private val runtime = AtomicReference<RuntimeState?>(null)
+    private var previousDepthMap: ByteArray? = null
+    private var previousDepthWidth = 0
+    private var previousDepthHeight = 0
 
     private data class RuntimeState(
         val model: CompiledModel,
@@ -103,12 +107,25 @@ class MiDaSDepthEstimator(
                     active.model.run(active.inputs, active.outputs)
                     val prediction = active.outputs[0].readFloat()
                     val depthMap = buildFarMap(prediction, frame)
-                    if (depthMap != null && !closed.get()) {
-                        onDepth(depthMap, frame.sourceWidth, frame.sourceHeight)
+                    if (!closed.get()) {
+                        if (depthMap == null) {
+                            previousDepthMap = null
+                            previousDepthWidth = 0
+                            previousDepthHeight = 0
+                            onDepth(null, 0, 0)
+                        } else {
+                            val stableDepth = stabilizeDepthMap(
+                                depthMap, frame.sourceWidth, frame.sourceHeight
+                            )
+                            onDepth(stableDepth, frame.sourceWidth, frame.sourceHeight)
+                        }
                     }
                 } catch (error: Exception) {
                     Log.e(TAG, "MiDaS inference failed; disabling depth model", error)
                     disableRuntime()
+                    previousDepthMap = null
+                    previousDepthWidth = 0
+                    previousDepthHeight = 0
                     if (!closed.get()) {
                         onDepth(null, 0, 0)
                         onStatus("Unavailable · using segmentation-only blur")
@@ -303,6 +320,43 @@ class MiDaSDepthEstimator(
             }
         }
         return output
+    }
+
+
+    /**
+     * MiDaS runs less often than the camera. A small temporal filter removes
+     * depth shimmer between inferences while quickly accepting large changes
+     * at moving edges, so the old silhouette does not trail behind the subject.
+     */
+    private fun stabilizeDepthMap(
+        current: ByteArray,
+        width: Int,
+        height: Int
+    ): ByteArray {
+        val previous = previousDepthMap
+        if (
+            previous == null ||
+            previous.size != current.size ||
+            previousDepthWidth != width ||
+            previousDepthHeight != height
+        ) {
+            previousDepthMap = current.copyOf()
+            previousDepthWidth = width
+            previousDepthHeight = height
+            return current
+        }
+
+        val result = ByteArray(current.size)
+        for (index in current.indices) {
+            val newValue = current[index].toInt() and 0xFF
+            val oldValue = previous[index].toInt() and 0xFF
+            val delta = abs(newValue - oldValue)
+            val response = if (delta > 72) 0.90f else 0.58f
+            result[index] = (oldValue + (newValue - oldValue) * response)
+                .toInt().coerceIn(0, 255).toByte()
+        }
+        previousDepthMap = result
+        return result
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, value: Float): Float {
