@@ -7,9 +7,11 @@ import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.max
 
 private data class SegmentedFrame(
     val bitmap: Bitmap,
@@ -19,9 +21,12 @@ private data class SegmentedFrame(
 )
 
 /**
- * Composites the sharp camera frame and its segmentation mask in one GL pass.
- * Unlike the previous PreviewView + ImageView stack, both layers originate
- * from the exact same analyzed frame.
+ * GPU compositor for the segmented camera frame.
+ *
+ * Blur is performed at half resolution using two separable Gaussian passes:
+ * horizontal -> vertical -> final foreground composite. This gives a much
+ * smoother blur than the previous 9-sample cross while reducing the number
+ * of pixels processed by the blur passes.
  */
 class PortraitBlurSurface(context: Context) : GLSurfaceView(context) {
     private val renderer = PortraitBlurRenderer()
@@ -31,11 +36,6 @@ class PortraitBlurSurface(context: Context) : GLSurfaceView(context) {
         preserveEGLContextOnPause = true
         setRenderer(renderer)
         renderMode = RENDERMODE_WHEN_DIRTY
-    }
-
-    fun setBlurEnabled(enabled: Boolean) {
-        renderer.setBlurEnabled(enabled)
-        requestRender()
     }
 
     fun submitFrame(bitmap: Bitmap, mask: ByteArray, maskWidth: Int, maskHeight: Int) {
@@ -51,30 +51,42 @@ class PortraitBlurSurface(context: Context) : GLSurfaceView(context) {
 
 private class PortraitBlurRenderer : GLSurfaceView.Renderer {
     private val pending = AtomicReference<SegmentedFrame?>(null)
-    private var program = 0
+
+    private var compositeProgram = 0
+    private var blurProgram = 0
+
     private var cameraTexture = 0
     private var maskTexture = 0
+    private var blurTextures = IntArray(2)
+    private var blurFramebuffers = IntArray(2)
+
     private var surfaceWidth = 1
     private var surfaceHeight = 1
     private var cameraWidth = 0
     private var cameraHeight = 0
     private var maskWidth = 0
     private var maskHeight = 0
+    private var blurWidth = 0
+    private var blurHeight = 0
+
     private var maskUploadBuffer: ByteBuffer? = null
-    private lateinit var quadBuffer: java.nio.FloatBuffer
-    private var positionLocation = -1
-    private var texCoordLocation = -1
+    private lateinit var quadBuffer: FloatBuffer
+
+    private var compositePositionLocation = -1
+    private var compositeTexCoordLocation = -1
     private var cameraLocation = -1
     private var maskLocation = -1
-    private var texelLocation = -1
+    private var blurredLocation = -1
+    private var maskTexelLocation = -1
     private var imageAspectLocation = -1
     private var viewAspectLocation = -1
-    private var blurEnabledLocation = -1
-    @Volatile private var blurEnabled = true
 
-    fun setBlurEnabled(enabled: Boolean) {
-        blurEnabled = enabled
-    }
+    private var blurPositionLocation = -1
+    private var blurTexCoordLocation = -1
+    private var blurInputLocation = -1
+    private var blurTexelLocation = -1
+    private var blurDirectionLocation = -1
+    private var blurRadiusLocation = -1
 
     fun submit(frame: SegmentedFrame) {
         pending.getAndSet(frame)?.bitmap?.recycle()
@@ -86,23 +98,32 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
-        program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        val textures = IntArray(2)
-        GLES20.glGenTextures(2, textures, 0)
-        cameraTexture = textures[0]
-        maskTexture = textures[1]
+
+        compositeProgram = createProgram(VERTEX_SHADER, COMPOSITE_SHADER)
+        blurProgram = createProgram(VERTEX_SHADER, BLUR_SHADER)
+
+        val cameraAndMask = IntArray(2)
+        GLES20.glGenTextures(2, cameraAndMask, 0)
+        cameraTexture = cameraAndMask[0]
+        maskTexture = cameraAndMask[1]
         configureTexture(cameraTexture)
         configureTexture(maskTexture)
 
-        // Resolve shader locations once, not on every camera frame.
-        positionLocation = GLES20.glGetAttribLocation(program, "aPosition")
-        texCoordLocation = GLES20.glGetAttribLocation(program, "aTexCoord")
-        cameraLocation = GLES20.glGetUniformLocation(program, "uCamera")
-        maskLocation = GLES20.glGetUniformLocation(program, "uMask")
-        texelLocation = GLES20.glGetUniformLocation(program, "uTexel")
-        imageAspectLocation = GLES20.glGetUniformLocation(program, "uImageAspect")
-        viewAspectLocation = GLES20.glGetUniformLocation(program, "uViewAspect")
-        blurEnabledLocation = GLES20.glGetUniformLocation(program, "uBlurEnabled")
+        compositePositionLocation = GLES20.glGetAttribLocation(compositeProgram, "aPosition")
+        compositeTexCoordLocation = GLES20.glGetAttribLocation(compositeProgram, "aTexCoord")
+        cameraLocation = GLES20.glGetUniformLocation(compositeProgram, "uCamera")
+        maskLocation = GLES20.glGetUniformLocation(compositeProgram, "uMask")
+        blurredLocation = GLES20.glGetUniformLocation(compositeProgram, "uBlurred")
+        maskTexelLocation = GLES20.glGetUniformLocation(compositeProgram, "uMaskTexel")
+        imageAspectLocation = GLES20.glGetUniformLocation(compositeProgram, "uImageAspect")
+        viewAspectLocation = GLES20.glGetUniformLocation(compositeProgram, "uViewAspect")
+
+        blurPositionLocation = GLES20.glGetAttribLocation(blurProgram, "aPosition")
+        blurTexCoordLocation = GLES20.glGetAttribLocation(blurProgram, "aTexCoord")
+        blurInputLocation = GLES20.glGetUniformLocation(blurProgram, "uInput")
+        blurTexelLocation = GLES20.glGetUniformLocation(blurProgram, "uTexel")
+        blurDirectionLocation = GLES20.glGetUniformLocation(blurProgram, "uDirection")
+        blurRadiusLocation = GLES20.glGetUniformLocation(blurProgram, "uRadius")
 
         val vertices = floatArrayOf(
             -1f, -1f, 0f, 1f,
@@ -115,11 +136,15 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
             .asFloatBuffer()
             .apply { put(vertices); position(0) }
 
-        // A recreated EGL context has no valid texture storage.
+        // An EGL context recreation invalidates all previous GPU allocations.
+        blurTextures = IntArray(2)
+        blurFramebuffers = IntArray(2)
         cameraWidth = 0
         cameraHeight = 0
         maskWidth = 0
         maskHeight = 0
+        blurWidth = 0
+        blurHeight = 0
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -129,58 +154,52 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        val frame = pending.getAndSet(null) ?: return
-        try {
-            GLES20.glUseProgram(program)
+        val frame = pending.getAndSet(null) ?: run {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            return
+        }
 
-            // Allocate texture storage only when dimensions change. For normal
-            // frames update the existing texture instead of redefining it.
+        try {
+            uploadCameraFrame(frame.bitmap)
+            uploadMask(frame.mask, frame.maskWidth, frame.maskHeight)
+            ensureBlurTargets(frame.bitmap.width, frame.bitmap.height)
+
+            // Pass 1: downsample + horizontal Gaussian.
+            renderBlurPass(
+                sourceTexture = cameraTexture,
+                targetFramebuffer = blurFramebuffers[0],
+                directionX = 1f,
+                directionY = 0f
+            )
+
+            // Pass 2: vertical Gaussian at half resolution.
+            renderBlurPass(
+                sourceTexture = blurTextures[0],
+                targetFramebuffer = blurFramebuffers[1],
+                directionX = 0f,
+                directionY = 1f
+            )
+
+            // Final pass: sharp subject over the blurred background.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glUseProgram(compositeProgram)
+
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cameraTexture)
-            if (frame.bitmap.width != cameraWidth || frame.bitmap.height != cameraHeight) {
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame.bitmap, 0)
-                cameraWidth = frame.bitmap.width
-                cameraHeight = frame.bitmap.height
-            } else {
-                GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, frame.bitmap)
-            }
-
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
-            var uploadBuffer = maskUploadBuffer
-            if (uploadBuffer == null || uploadBuffer.capacity() != frame.mask.size) {
-                uploadBuffer = ByteBuffer.allocateDirect(frame.mask.size)
-                    .order(ByteOrder.nativeOrder())
-                maskUploadBuffer = uploadBuffer
-            }
-            uploadBuffer.clear()
-            uploadBuffer.put(frame.mask)
-            uploadBuffer.position(0)
-
-            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-            if (frame.maskWidth != maskWidth || frame.maskHeight != maskHeight) {
-                GLES20.glTexImage2D(
-                    GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-                    frame.maskWidth, frame.maskHeight, 0,
-                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, uploadBuffer
-                )
-                maskWidth = frame.maskWidth
-                maskHeight = frame.maskHeight
-            } else {
-                GLES20.glTexSubImage2D(
-                    GLES20.GL_TEXTURE_2D, 0, 0, 0,
-                    frame.maskWidth, frame.maskHeight,
-                    GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, uploadBuffer
-                )
-            }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTextures[1])
 
             GLES20.glUniform1i(cameraLocation, 0)
             GLES20.glUniform1i(maskLocation, 1)
+            GLES20.glUniform1i(blurredLocation, 2)
             GLES20.glUniform2f(
-                texelLocation,
-                1f / frame.bitmap.width,
-                1f / frame.bitmap.height
+                maskTexelLocation,
+                1f / frame.maskWidth.coerceAtLeast(1),
+                1f / frame.maskHeight.coerceAtLeast(1)
             )
             GLES20.glUniform1f(
                 imageAspectLocation,
@@ -190,29 +209,166 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
                 viewAspectLocation,
                 surfaceWidth.toFloat() / surfaceHeight
             )
-            GLES20.glUniform1f(blurEnabledLocation, if (blurEnabled) 1f else 0f)
 
-            quadBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(positionLocation)
-            GLES20.glVertexAttribPointer(positionLocation, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-            quadBuffer.position(2)
-            GLES20.glEnableVertexAttribArray(texCoordLocation)
-            GLES20.glVertexAttribPointer(texCoordLocation, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            GLES20.glDisableVertexAttribArray(positionLocation)
-            GLES20.glDisableVertexAttribArray(texCoordLocation)
+            drawQuad(compositePositionLocation, compositeTexCoordLocation)
+        } catch (error: Exception) {
+            android.util.Log.e("BlurVideo", "GPU compositor failed", error)
         } finally {
             frame.bitmap.recycle()
         }
     }
 
+    private fun uploadCameraFrame(bitmap: Bitmap) {
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cameraTexture)
+        if (bitmap.width != cameraWidth || bitmap.height != cameraHeight) {
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+            cameraWidth = bitmap.width
+            cameraHeight = bitmap.height
+        } else {
+            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        }
+    }
+
+    private fun uploadMask(mask: ByteArray, width: Int, height: Int) {
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+
+        var buffer = maskUploadBuffer
+        if (buffer == null || buffer.capacity() != mask.size) {
+            buffer = ByteBuffer.allocateDirect(mask.size).order(ByteOrder.nativeOrder())
+            maskUploadBuffer = buffer
+        }
+        buffer.clear()
+        buffer.put(mask)
+        buffer.position(0)
+
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        if (width != maskWidth || height != maskHeight) {
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+                width, height, 0,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buffer
+            )
+            maskWidth = width
+            maskHeight = height
+        } else {
+            GLES20.glTexSubImage2D(
+                GLES20.GL_TEXTURE_2D, 0, 0, 0,
+                width, height,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buffer
+            )
+        }
+    }
+
+    private fun ensureBlurTargets(sourceWidth: Int, sourceHeight: Int) {
+        val targetWidth = max(1, sourceWidth / 2)
+        val targetHeight = max(1, sourceHeight / 2)
+        if (targetWidth == blurWidth &&
+            targetHeight == blurHeight &&
+            blurTextures.all { it != 0 } &&
+            blurFramebuffers.all { it != 0 }
+        ) return
+
+        if (blurTextures.any { it != 0 }) {
+            GLES20.glDeleteTextures(blurTextures.size, blurTextures, 0)
+        }
+        if (blurFramebuffers.any { it != 0 }) {
+            GLES20.glDeleteFramebuffers(blurFramebuffers.size, blurFramebuffers, 0)
+        }
+
+        blurTextures = IntArray(2)
+        blurFramebuffers = IntArray(2)
+        GLES20.glGenTextures(2, blurTextures, 0)
+        GLES20.glGenFramebuffers(2, blurFramebuffers, 0)
+
+        for (index in 0..1) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, blurTextures[index])
+            configureBoundTexture()
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+                targetWidth, targetHeight, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+            )
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, blurFramebuffers[index])
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER,
+                GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D,
+                blurTextures[index],
+                0
+            )
+            check(
+                GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) ==
+                    GLES20.GL_FRAMEBUFFER_COMPLETE
+            ) { "Blur framebuffer is incomplete" }
+        }
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        blurWidth = targetWidth
+        blurHeight = targetHeight
+    }
+
+    private fun renderBlurPass(
+        sourceTexture: Int,
+        targetFramebuffer: Int,
+        directionX: Float,
+        directionY: Float
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFramebuffer)
+        GLES20.glViewport(0, 0, blurWidth, blurHeight)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glUseProgram(blurProgram)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sourceTexture)
+        GLES20.glUniform1i(blurInputLocation, 0)
+        GLES20.glUniform2f(
+            blurTexelLocation,
+            1f / blurWidth.coerceAtLeast(1),
+            1f / blurHeight.coerceAtLeast(1)
+        )
+        GLES20.glUniform2f(blurDirectionLocation, directionX, directionY)
+        GLES20.glUniform1f(blurRadiusLocation, BLUR_RADIUS)
+
+        drawQuad(blurPositionLocation, blurTexCoordLocation)
+    }
+
+    private fun drawQuad(positionLocation: Int, texCoordLocation: Int) {
+        quadBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(positionLocation)
+        GLES20.glVertexAttribPointer(
+            positionLocation, 2, GLES20.GL_FLOAT, false, 16, quadBuffer
+        )
+        quadBuffer.position(2)
+        GLES20.glEnableVertexAttribArray(texCoordLocation)
+        GLES20.glVertexAttribPointer(
+            texCoordLocation, 2, GLES20.GL_FLOAT, false, 16, quadBuffer
+        )
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(positionLocation)
+        GLES20.glDisableVertexAttribArray(texCoordLocation)
+    }
+
     private fun configureTexture(texture: Int) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        configureBoundTexture()
+    }
+
+    private fun configureBoundTexture() {
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE
+        )
     }
 
     private fun createProgram(vertex: String, fragment: String): Int {
@@ -227,6 +383,7 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
             }
             return shader
         }
+
         val vertexShader = compile(GLES20.GL_VERTEX_SHADER, vertex)
         val fragmentShader = compile(GLES20.GL_FRAGMENT_SHADER, fragment)
         val linked = GLES20.glCreateProgram()
@@ -244,6 +401,8 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
     }
 
     companion object {
+        private const val BLUR_RADIUS = 1.65f
+
         private const val VERTEX_SHADER = """
             attribute vec2 aPosition;
             attribute vec2 aTexCoord;
@@ -254,15 +413,38 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
             }
         """
 
-        private const val FRAGMENT_SHADER = """
+        private const val BLUR_SHADER = """
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uInput;
+            uniform vec2 uTexel;
+            uniform vec2 uDirection;
+            uniform float uRadius;
+
+            void main() {
+                vec2 stepSize = uDirection * uTexel * uRadius;
+                vec4 color = texture2D(uInput, vTexCoord) * 0.227027;
+                color += texture2D(uInput, vTexCoord + stepSize * 1.0) * 0.1945946;
+                color += texture2D(uInput, vTexCoord - stepSize * 1.0) * 0.1945946;
+                color += texture2D(uInput, vTexCoord + stepSize * 2.0) * 0.1216216;
+                color += texture2D(uInput, vTexCoord - stepSize * 2.0) * 0.1216216;
+                color += texture2D(uInput, vTexCoord + stepSize * 3.0) * 0.054054;
+                color += texture2D(uInput, vTexCoord - stepSize * 3.0) * 0.054054;
+                color += texture2D(uInput, vTexCoord + stepSize * 4.0) * 0.016216;
+                color += texture2D(uInput, vTexCoord - stepSize * 4.0) * 0.016216;
+                gl_FragColor = color;
+            }
+        """
+
+        private const val COMPOSITE_SHADER = """
             precision highp float;
             varying vec2 vTexCoord;
             uniform sampler2D uCamera;
             uniform sampler2D uMask;
-            uniform vec2 uTexel;
+            uniform sampler2D uBlurred;
+            uniform vec2 uMaskTexel;
             uniform float uImageAspect;
             uniform float uViewAspect;
-            uniform float uBlurEnabled;
 
             void main() {
                 vec2 uv = vTexCoord;
@@ -274,22 +456,19 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
                     uv.y = (uv.y - 0.5) * visible + 0.5;
                 }
 
-                vec4 sharp = texture2D(uCamera, uv);
-                vec2 d = uTexel * 8.0;
-                vec3 blur = sharp.rgb * 0.20;
-                blur += texture2D(uCamera, uv + vec2( d.x, 0.0)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2(-d.x, 0.0)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2(0.0,  d.y)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2(0.0, -d.y)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2( d.x,  d.y)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2(-d.x,  d.y)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2( d.x, -d.y)).rgb * 0.10;
-                blur += texture2D(uCamera, uv + vec2(-d.x, -d.y)).rgb * 0.10;
+                vec3 sharp = texture2D(uCamera, uv).rgb;
+                vec3 blurred = texture2D(uBlurred, uv).rgb;
 
-                float confidence = texture2D(uMask, uv).r;
-                float foreground = smoothstep(0.30, 0.70, confidence);
-                vec3 background = mix(sharp.rgb, blur, uBlurEnabled);
-                gl_FragColor = vec4(mix(background, sharp.rgb, foreground), 1.0);
+                // A small 5-tap mask filter reduces isolated mask noise and
+                // gives the subject boundary a softer transition.
+                float confidence = texture2D(uMask, uv).r * 0.50;
+                confidence += texture2D(uMask, uv + vec2(uMaskTexel.x, 0.0)).r * 0.125;
+                confidence += texture2D(uMask, uv - vec2(uMaskTexel.x, 0.0)).r * 0.125;
+                confidence += texture2D(uMask, uv + vec2(0.0, uMaskTexel.y)).r * 0.125;
+                confidence += texture2D(uMask, uv - vec2(0.0, uMaskTexel.y)).r * 0.125;
+
+                float foreground = smoothstep(0.34, 0.66, confidence);
+                gl_FragColor = vec4(mix(blurred, sharp, foreground), 1.0);
             }
         """
     }
