@@ -6,20 +6,20 @@ import androidx.camera.core.SurfaceProcessor
 import java.util.concurrent.Executor
 
 /**
- * Applies the GPU compositor to both CameraX preview and video output.
- * This makes the saved MP4 contain the same blur as the live preview.
- *
- * SurfaceOutput.updateTransformMatrix() is used per output, so CameraX's
- * crop and rotation transforms are respected independently for preview
- * and for the video encoder.
+ * Applies the GPU compositor to CameraX preview and, only while recording,
+ * the video encoder output.
  */
 class PortraitBlurEffect(
     targets: Int,
     executor: Executor,
-    processor: SurfaceProcessor
+    processor: SurfaceProcessor,
+    onError: (Throwable) -> Unit = {}
 ) : CameraEffect(
     targets,
     executor,
     processor,
-    { error -> Log.e("PortraitBlurEffect", "Camera effect failed", error) }
+    { error ->
+        Log.e("PortraitBlurEffect", "Camera effect failed", error)
+        onError(error)
+    }
 )
