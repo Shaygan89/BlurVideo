@@ -33,7 +33,7 @@ class PortraitBlurSurface(context: Context) : GLSurfaceView(context) {
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun submitFrame(bitmap: Bitmap, mask: ByteArray, maskWidth: Int, maskHeight: Int) {
+    fun setBlurEnabled(enabled: Boolean) {\n        renderer.setBlurEnabled(enabled)\n        requestRender()\n    }\n\n    fun submitFrame(bitmap: Bitmap, mask: ByteArray, maskWidth: Int, maskHeight: Int) {
         renderer.submit(SegmentedFrame(bitmap, mask, maskWidth, maskHeight))
         requestRender()
     }
@@ -50,7 +50,7 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
     private var cameraTexture = 0
     private var maskTexture = 0
     private var surfaceWidth = 1
-    private var surfaceHeight = 1
+    private var surfaceHeight = 1\n    @Volatile private var blurEnabled = true\n\n    fun setBlurEnabled(enabled: Boolean) {\n        blurEnabled = enabled\n    }
 
     fun submit(frame: SegmentedFrame) {
         pending.getAndSet(frame)?.bitmap?.recycle()
