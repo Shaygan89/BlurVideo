@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +107,8 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     }
     var camera by remember { mutableStateOf<Camera?>(null) }
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var recordingRequested by remember { mutableStateOf(false) }
+    var requestedAudio by remember { mutableStateOf(false) }
     var activeRecording by remember { mutableStateOf(false) }
     var recordingStatus by remember { mutableStateOf("Ready to record") }
     var trackingStatus by remember { mutableStateOf("Off") }
@@ -180,6 +183,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                         } else {
                             "Recording failed (${event.error})"
                         }
+                        recordingRequested = false
                     }
                 }
             }
@@ -188,6 +192,14 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         } catch (error: Exception) {
             activeRecording = false
             recordingStatus = "Could not start recording: ${error.message ?: "unknown error"}"
+        }
+    }
+
+    LaunchedEffect(recordingRequested, videoCapture) {
+        if (recordingRequested && videoCapture != null &&
+            recordingReference.get() == null
+        ) {
+            beginRecording(withAudio = requestedAudio)
         }
     }
 
@@ -202,8 +214,9 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        requestedAudio = granted
         if (!granted) recordingStatus = "Microphone unavailable; recording without audio"
-        beginRecording(withAudio = granted)
+        recordingRequested = true
     }
 
     DisposableEffect(analysisExecutor) {
@@ -384,7 +397,7 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        enabled = !activeRecording,
+                        enabled = !activeRecording && !recordingRequested,
                         onClick = {
                             blurEnabled = !blurEnabled
                             trackingStatus = if (blurEnabled) "Off" else "Searching…"
@@ -402,21 +415,30 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                             if (recordingReference.get() != null) {
                                 recordingReference.get()?.stop()
                                 recordingStatus = "Saving recording…"
-                            } else if (
-                                ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                            ) {
-                                beginRecording(withAudio = true)
-                            } else {
-                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else if (!recordingRequested) {
+                                if (
+                                    ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    requestedAudio = true
+                                    recordingRequested = true
+                                } else {
+                                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
                             }
                         },
-                        enabled = videoCapture != null || activeRecording,
+                        enabled = hasCameraPermission,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(if (activeRecording) "Stop recording" else "Record video")
+                        Text(
+                            when {
+                                activeRecording -> "Stop recording"
+                                recordingRequested -> "Preparing…"
+                                else -> "Record video"
+                            }
+                        )
                     }
                 }
                 if (focusMarker != null) {
@@ -453,7 +475,9 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    DisposableEffect(lifecycleOwner, hasCameraPermission, blurEnabled, previewView) {
+    DisposableEffect(
+        lifecycleOwner, hasCameraPermission, blurEnabled, recordingRequested, previewView
+    ) {
         if (!hasCameraPermission) {
             camera = null
             videoCapture = null
@@ -481,22 +505,37 @@ private fun BlurVideoScreen(lifecycleOwner: LifecycleOwner) {
                         .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
                     // FHD recording; the blur passes themselves run at half resolution.
-                    val recorder = Recorder.Builder()
-                        .setQualitySelector(QualitySelector.from(Quality.FHD))
-                        .build()
-                    val video = VideoCapture.Builder(recorder)
-                        .setTargetRotation(rotation)
-                        .build()
+                    // Do not keep the encoder output active during preview-only
+                    // use. It is attached only after the user presses Record.
+                    val video = if (recordingRequested) {
+                        val recorder = Recorder.Builder()
+                            .setQualitySelector(QualitySelector.from(Quality.FHD))
+                            .build()
+                        VideoCapture.Builder(recorder)
+                            .setTargetRotation(rotation)
+                            .build()
+                    } else {
+                        null
+                    }
 
                     val groupBuilder = UseCaseGroup.Builder()
                         .addUseCase(preview)
-                        .addUseCase(video)
+                    video?.let { groupBuilder.addUseCase(it) }
+
+                    // Share the same sensor crop across Preview, VideoCapture
+                    // and ImageAnalysis so the segmentation mask stays aligned.
+                    previewView.viewPort?.let { groupBuilder.setViewPort(it) }
 
                     if (blurEnabled) {
                         val activeProcessor = PortraitBlurProcessor()
                         processor = activeProcessor
+                        val effectTargets = if (video != null) {
+                            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+                        } else {
+                            CameraEffect.PREVIEW
+                        }
                         val effect = PortraitBlurEffect(
-                            CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+                            effectTargets,
                             context.mainExecutor,
                             activeProcessor
                         )
