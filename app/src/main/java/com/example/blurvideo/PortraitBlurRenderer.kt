@@ -214,6 +214,9 @@ private class PortraitBlurRenderer : GLSurfaceView.Renderer {
         } catch (error: Exception) {
             android.util.Log.e("BlurVideo", "GPU compositor failed", error)
         } finally {
+            // Always return to the window framebuffer in case a blur pass fails.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
             frame.bitmap.recycle()
         }
     }
